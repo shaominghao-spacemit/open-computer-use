@@ -3,6 +3,9 @@ package main
 // desktop picks the input and capture paths for the session: X11 sessions use
 // XTest and root-window capture; Wayland sessions use xdg-desktop-portal, then the
 // AT-SPI device event controller, then XTest (which reaches Xwayland apps only).
+// Keys and text add one more path, the compositor's virtual keyboard through wtype
+// (wtype_input.go), because a portal without RemoteDesktop — xdg-desktop-portal-wlr
+// implements ScreenCast and Screenshot only — leaves a native Wayland app unreachable.
 
 import (
 	"context"
@@ -71,9 +74,11 @@ func socketAnswers(network, address string) bool {
 	return true
 }
 
-// inputAttempt runs one input path. Only a path that could not start (its backend is unreachable, or the portal
-// gave no session) gives way to the next: any other error is the call's answer, since input that may have landed is
-// never sent a second way and a refusal (the keyboard state, a key the route drops) holds for every way.
+// inputAttempt runs one input path. A path that could not start (unavailable: its backend is unreachable, or the
+// portal gave no session) or that has no way to carry this input (cannotCarry: the RemoteDesktop keysym route drops a
+// character outside ASCII) gives way to the next, because nothing was sent through it. Any other error is the call's
+// answer: input that may have landed is never sent a second way, and a refusal of the keyboard state holds for every
+// way.
 type inputAttempt struct {
 	name, via string
 	run       func() error
@@ -85,6 +90,15 @@ type unavailable struct{ err error }
 func (u unavailable) Error() string { return u.err.Error() }
 func (u unavailable) Unwrap() error { return u.err }
 
+// cannotCarry is the error of a path that started and found it has no way to send this input — the RemoteDesktop
+// keysym route drops a character outside ASCII, say. Nothing was sent either, so the next path gets its turn: a
+// virtual keyboard (wtype_input.go) types what the portal cannot, and the caller is told that only when no path at
+// all could carry it.
+type cannotCarry struct{ err error }
+
+func (c cannotCarry) Error() string { return c.err.Error() }
+func (c cannotCarry) Unwrap() error { return c.err }
+
 // runInput sends input down the first path that starts, and says which (its via).
 func runInput(attempts []inputAttempt) (string, error) {
 	var failures []string
@@ -95,33 +109,40 @@ func runInput(attempts []inputAttempt) (string, error) {
 		}
 		err := attempt.run()
 		var skip unavailable
-		if !errors.As(err, &skip) {
-			return attempt.via, err
+		var carry cannotCarry
+		if errors.As(err, &skip) || errors.As(err, &carry) {
+			only = err // the last reason heard is the one reported when only one path was in play
+			failures = append(failures, attempt.name+": "+err.Error())
+			continue
 		}
-		only = skip.err
-		failures = append(failures, attempt.name+": "+err.Error())
+		return attempt.via, err
 	}
 	switch len(failures) {
 	case 0:
-		return "", errors.New("no input path is available in this session (no X display, no xdg-desktop-portal RemoteDesktop, no AT-SPI registry)")
+		return "", errors.New("no input path is available in this session (no X display, no xdg-desktop-portal RemoteDesktop, no AT-SPI registry, no wtype)")
 	case 1:
 		return "", only
 	}
-	return "", refusal(codeStateUnavailable, "no input path could start (nothing was sent): "+strings.Join(failures, "; "))
+	return "", refusal(codeStateUnavailable, "no input path could send this (nothing was sent): "+strings.Join(failures, "; "))
 }
 
 // inputPaths is the session's input paths in the order tried; xtest is the XTest path's via for this kind of input.
-func inputPaths(xtest string, x11 func(*x11Backend) error, portal func(*portalBackend) error, dec func(*atspiClient) error) []inputAttempt {
+// vpointer is the compositor's own virtual pointer, which reaches a native Wayland app where XTest and the device
+// event controller cannot.
+func inputPaths(xtest string, x11 func(*x11Backend) error, portal func(*portalBackend) error, dec func(*atspiClient) error, vpointer func(*vpointerBackend) error) []inputAttempt {
 	x11Attempt := pathAttempt("XTest", xtest, sharedX11, x11)
 	portalAttempt := pathAttempt("RemoteDesktop portal", "portal", sharedPortal, portal)
 	decAttempt := pathAttempt("AT-SPI device events", "atspi_device_events", sharedATSPI, dec)
+	vpointerAttempt := pathAttempt("wlr virtual pointer", "wlr_virtual_pointer", sharedVpointer, vpointer)
 	if isWaylandSession() {
 		// XTest and the device event controller reach Xwayland clients only: for a
 		// native Wayland app they would "succeed" and deliver nothing.
 		if !inputTargetIsX11Client() {
-			return []inputAttempt{portalAttempt}
+			// The compositor's virtual pointer goes first: it places the pointer exactly and asks no one, where the
+			// portal needs a RemoteDesktop backend (xdg-desktop-portal-wlr has none).
+			return []inputAttempt{vpointerAttempt, portalAttempt}
 		}
-		return []inputAttempt{portalAttempt, decAttempt, x11Attempt}
+		return []inputAttempt{portalAttempt, decAttempt, x11Attempt, vpointerAttempt}
 	}
 	return []inputAttempt{x11Attempt, decAttempt}
 }
@@ -138,6 +159,20 @@ func pathAttempt[B any](name, via string, shared func() (B, error), run func(B) 
 		}
 		return run(backend)
 	}}
+}
+
+// withVirtualKeyboard adds the wtype path to a session's input paths.
+func withVirtualKeyboard(attempts []inputAttempt, run func(*wtypeBackend) error) []inputAttempt {
+	return appendVirtualKeyboard(isWaylandSession(), attempts, run)
+}
+
+// appendVirtualKeyboard is withVirtualKeyboard without the session probe: the virtual keyboard is a Wayland route,
+// and it goes last so a session whose portal does have RemoteDesktop keeps taking that path first.
+func appendVirtualKeyboard(wayland bool, attempts []inputAttempt, run func(*wtypeBackend) error) []inputAttempt {
+	if run == nil || !wayland {
+		return attempts
+	}
+	return append(attempts, pathAttempt("wtype", "wtype", sharedWtype, run))
 }
 
 // inputTargetPID is the app the current action's input is for (0: unknown).
@@ -162,19 +197,21 @@ func inputTargetIsX11Client() bool {
 }
 
 func desktopPressKey(key parsedKey) (string, error) {
-	return runInput(inputPaths("keys",
+	return runInput(withVirtualKeyboard(inputPaths("keys",
 		func(x *x11Backend) error { return x.PressKey(key) },
 		func(p *portalBackend) error { return p.PressKey(key) },
 		func(c *atspiClient) error { return decPressKey(c, key) },
-	))
+		nil, // the virtual pointer protocol carries no keys; wtype below is the Wayland route
+	), func(w *wtypeBackend) error { return w.PressKey(key) }))
 }
 
 func desktopTypeText(text string) (string, error) {
-	return runInput(inputPaths("keys",
+	return runInput(withVirtualKeyboard(inputPaths("keys",
 		func(x *x11Backend) error { return x.TypeText(text) },
 		func(p *portalBackend) error { return p.TypeText(text) },
 		func(c *atspiClient) error { return decTypeText(c, text) },
-	))
+		nil,
+	), func(w *wtypeBackend) error { return w.TypeText(text) }))
 }
 
 // decTypeText types text through the AT-SPI device event controller, a keysym per character, with no pause between:
@@ -205,6 +242,7 @@ func desktopClick(x, y int, button string, count int) (string, error) {
 			}
 			return nil
 		},
+		func(v *vpointerBackend) error { return v.Click(x, y, button, count) },
 	))
 }
 
@@ -213,6 +251,7 @@ func desktopMove(x, y int) (string, error) {
 		func(b *x11Backend) error { return b.Move(x, y) },
 		func(p *portalBackend) error { return p.Move(x, y) },
 		func(c *atspiClient) error { return c.generateMouseEvent(x, y, "abs") },
+		func(v *vpointerBackend) error { return v.Move(x, y) },
 	))
 }
 
@@ -257,6 +296,7 @@ func desktopDrag(fromX, fromY, toX, toY int) (string, error) {
 		func(b *x11Backend) error { return b.Drag(plan) },
 		func(p *portalBackend) error { return p.Drag(dwelling) },
 		func(c *atspiClient) error { return decDrag(c, dwelling) },
+		func(v *vpointerBackend) error { return v.Drag(dwelling) },
 	))
 }
 
@@ -277,6 +317,7 @@ func desktopScroll(x, y int, direction string, clicks int) (string, error) {
 		func(b *x11Backend) error { return b.Scroll(x, y, direction, clicks) },
 		func(p *portalBackend) error { return p.Scroll(x, y, direction, clicks) },
 		nil,
+		func(v *vpointerBackend) error { return v.Scroll(x, y, direction, clicks) },
 	))
 }
 
@@ -309,12 +350,9 @@ func decPressKey(c *atspiClient, key parsedKey) error {
 	return err
 }
 
-// captureWindowImageID is a window's picture: on X11 the window's own visible pixels (x11capture.go; windows that
-// share a frame, maximized documents of one app, are told apart by the X window id), on Wayland the part of the
-// Screenshot portal's picture the window covers, where its place is proven (portal_capture.go). A blank picture (a
-// compositor refusing capture, a window not painted yet) is an error.
+// captureWindowImageID uses X11 window capture or GNOME's verified portal crop.
 func captureWindowImageID(windowID int, bounds *frame) (*image.RGBA, error) {
-	if bounds == nil || bounds.Width <= 0 || bounds.Height <= 0 {
+	if !bounds.usable() {
 		return nil, errors.New("no window bounds")
 	}
 	img, err := captureWindowPixels(windowID, *bounds)

@@ -79,10 +79,13 @@ func portalReachable(keysym uint32) bool {
 	return keysym >= 0x20 && keysym <= 0x7e || keysym >= 0xfe00 && keysym <= 0xffff || keysym >= 0x1008ff00
 }
 
+// unreachableKeys refuses a keysym this route would accept and then drop. The keysym never reaches the compositor,
+// so the refusal is cannotCarry rather than final: another path — the virtual keyboard of wtype_input.go — types
+// what this one cannot, and the caller hears this reason only when no path carries the character.
 func unreachableKeys(keysyms ...uint32) error {
 	for _, keysym := range keysyms {
 		if !portalReachable(keysym) {
-			return refusalf(codeNotSupported, "keysym 0x%x is outside what the Wayland keyboard route delivers (ASCII, function and modifier keys): set the field's value instead of typing it (nothing was typed)", keysym)
+			return cannotCarry{refusalf(codeNotSupported, "keysym 0x%x is outside what the RemoteDesktop keysym route delivers (ASCII, function and modifier keys): set the field's value instead of typing it (nothing was typed)", keysym)}
 		}
 	}
 	return nil

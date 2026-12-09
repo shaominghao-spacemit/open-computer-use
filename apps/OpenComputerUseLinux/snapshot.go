@@ -2,8 +2,7 @@ package main
 
 // get_app_state in process: the app's front window read by readWindow (each level's reads in flight together), then
 // the nodes kept within the request's budget, controls ahead of other nodes and of what collections hold, printed one
-// indexed line each in document order. The picture is the window's own pixels (captureWindowImageID), never the
-// screen area it covers.
+// indexed line each in document order. A picture is included when the capture backend supports the selected window.
 
 import (
 	"bytes"
@@ -46,11 +45,12 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 	textLimit := snapshotTextLimit(request.TextLimit)
 	maxNodes := positiveOr(request.MaxTreeNodes, defaultMaxTreeNodes)
 	maxDepth := positiveOr(request.MaxTreeDepth, defaultMaxTreeDepth)
-	bounds := windowScreenFrame(window, app.pid)
+	bounds, fromLabwc := windowScreenFrame(window, app.pid)
 	snapshot := &appSnapshot{
 		App:          appDescriptor{Name: app.name, BundleIdentifier: app.name, PID: app.pid},
 		WindowTitle:  limitText(window.Name(), textLimit),
 		WindowBounds: bounds,
+		window:       window.ref(),
 	}
 	if request.IncludeAX == nil || *request.IncludeAX {
 		scan := scanLimit(maxNodes)
@@ -74,7 +74,9 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 		}
 	}
 	if request.IncludeScreenshot == nil || *request.IncludeScreenshot {
-		snapshot.ScreenshotPNGBase64 = windowPictureBase64(windows.idFor(window, app.pid), bounds)
+		snapshot.ScreenshotPNGBase64, snapshot.ScreenshotUnavailable = windowPicture(windows.idFor(window, app.pid), bounds, fromLabwc)
+	} else {
+		snapshot.ScreenshotOmitted = true
 	}
 	return snapshot, nil
 }
@@ -313,16 +315,21 @@ func selectedText(focused *axNode, textLimit int) string {
 	return limitText(focused.elem.Text(selections[0][0], selections[0][1]), textLimit)
 }
 
-// windowPictureBase64 is the window's picture as base64 PNG, "" when there is none to give (a compositor refusing
-// capture, a blank window): the snapshot then carries no image.
-func windowPictureBase64(windowID int, bounds *frame) string {
+// windowPicture returns a base64 PNG or the reason an image is unavailable.
+func windowPicture(windowID int, bounds *frame, fromLabwc bool) (picture, unavailable string) {
+	if fromLabwc {
+		return "", "labwc geometry cannot verify an unobscured window capture"
+	}
+	if !bounds.usable() {
+		return "", "the window's screen bounds could not be confirmed"
+	}
 	img, err := captureWindowImageID(windowID, bounds)
 	if err != nil {
-		return ""
+		return "", "no verified image of this window was captured"
 	}
 	var buffer bytes.Buffer
 	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buffer, img); err != nil {
-		return ""
+		return "", "the window image could not be encoded"
 	}
-	return base64.StdEncoding.EncodeToString(buffer.Bytes())
+	return base64.StdEncoding.EncodeToString(buffer.Bytes()), ""
 }

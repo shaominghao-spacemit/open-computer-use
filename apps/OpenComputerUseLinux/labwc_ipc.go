@@ -97,37 +97,23 @@ func processIsAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// findLabwcView matches a view by PID, app title, and app_id.
+// findLabwcView requires a unique match for all supplied identifiers.
 func findLabwcView(doc *labwcViewsDocument, windowTitle, appName string, pid int) *labwcView {
-	if doc == nil || len(doc.Views) == 0 {
+	if doc == nil || (pid <= 0 && windowTitle == "" && appName == "") {
 		return nil
 	}
-	// 1. Direct PID match if valid
-	if pid > 0 {
-		for i := range doc.Views {
-			v := &doc.Views[i]
-			if v.PID == pid {
-				return v
-			}
+	var match *labwcView
+	for i := range doc.Views {
+		view := &doc.Views[i]
+		if (pid > 0 && view.PID != pid) ||
+			(windowTitle != "" && view.Title != windowTitle) ||
+			(appName != "" && !strings.EqualFold(view.AppID, appName)) {
+			continue
 		}
-	}
-	// 2. Match by window title (exact or contained)
-	if windowTitle != "" {
-		for i := range doc.Views {
-			v := &doc.Views[i]
-			if strings.EqualFold(v.Title, windowTitle) || strings.Contains(strings.ToLower(v.Title), strings.ToLower(windowTitle)) {
-				return v
-			}
+		if match != nil {
+			return nil
 		}
+		match = view
 	}
-	// 3. Match by app_id
-	if appName != "" {
-		for i := range doc.Views {
-			v := &doc.Views[i]
-			if strings.EqualFold(v.AppID, appName) {
-				return v
-			}
-		}
-	}
-	return nil
+	return match
 }

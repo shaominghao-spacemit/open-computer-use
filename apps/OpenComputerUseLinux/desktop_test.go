@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"net"
@@ -153,8 +154,34 @@ func TestInputFallsThroughOnlyWhenAPathCouldNotStart(t *testing.T) {
 	}
 }
 
-// T37: the core state's group bits and held modifiers refuse typing; Num Lock's bit does not when its row holds only
-// Num Lock.
+// T38: a path that started but has no way to carry this input — the RemoteDesktop keysym route dropping a character
+// outside ASCII — gives way too, because nothing was sent: the virtual keyboard types what that route cannot.
+func TestInputFallsThroughWhenARouteCannotCarryTheKey(t *testing.T) {
+	carried := 0
+	second := inputAttempt{name: "wtype", via: "wtype", run: func() error { carried++; return nil }}
+	drops := inputAttempt{name: "portal", via: "portal", run: func() error {
+		return unreachableKeys(0x4e2d) // 中, a Unicode keysym the portal accepts and drops
+	}}
+	if via, err := runInput([]inputAttempt{drops, second}); err != nil || carried != 1 || via != "wtype" {
+		t.Fatalf("a route that cannot carry the key did not give way: via %q, err %v, ran %d", via, err, carried)
+	}
+	if err := unreachableKeys('a', 0xff0d); err != nil {
+		t.Fatalf("ASCII and Return are carried: %v", err)
+	}
+	err := unreachableKeys(0x4e2d)
+	var carry cannotCarry
+	if !errors.As(err, &carry) {
+		t.Fatalf("a dropped keysym is a refusal, not a route that cannot carry it: %v", err)
+	}
+	var typed *toolError
+	if !errors.As(err, &typed) || typed.code != codeNotSupported || typed.delivery != deliveryNotDelivered {
+		t.Fatalf("the reason kept its code: %v", err)
+	}
+	// With one path only, that reason is the answer.
+	if _, err := runInput([]inputAttempt{drops}); err == nil || !strings.Contains(err.Error(), "keysym 0x4e2d") {
+		t.Fatalf("a lone portal route lost its reason: %v", err)
+	}
+}
 func TestKeyboardStateRefusal(t *testing.T) {
 	const numLock = 0x10
 	for mask, want := range map[uint16]string{0: "", numLock: "", 0x1: "Shift", 0x2: "Caps Lock", 0x4: "Control", 0x2000: "layout 2", 0x4000: "layout 3"} {
@@ -178,5 +205,38 @@ func TestIsDisabled(t *testing.T) {
 		if got := isDisabled(stateSet(c.states), c.control); got != c.want {
 			t.Errorf("states %v control %v: disabled %v, want %v", c.states, c.control, got, c.want)
 		}
+	}
+}
+
+func TestScreenPointRequiresWindowOrigin(t *testing.T) {
+	x, y := 20.0, 30.0
+	if _, _, err := screenPoint(nil, nil, &x, &y); err == nil {
+		t.Fatal("coordinates were interpreted as absolute without a window origin")
+	}
+	window := frame{X: 100, Y: 50, Width: 600, Height: 420}
+	if gotX, gotY, err := screenPoint(&window, nil, &x, &y); err != nil || gotX != 120 || gotY != 80 {
+		t.Fatalf("window-relative point = %d,%d (%v), want 120,80", gotX, gotY, err)
+	}
+	if _, _, err := screenPoint(nil, nil, nil, nil); err == nil {
+		t.Fatal("a coordinate action without x/y was not refused")
+	}
+}
+
+func TestWindowPictureRequiresVerifiedWaylandBounds(t *testing.T) {
+	t.Cleanup(sessionKindForTest("wayland"))
+	for _, tc := range []struct {
+		name      string
+		bounds    *frame
+		fromLabwc bool
+	}{
+		{name: "missing bounds"},
+		{name: "invalid bounds", bounds: &frame{Width: 20}},
+		{name: "labwc bounds", bounds: &frame{Width: 20, Height: 20}, fromLabwc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if picture, reason := windowPicture(0, tc.bounds, tc.fromLabwc); picture != "" || reason == "" {
+				t.Fatalf("unverified capture: image present=%v, unavailable reason=%q", picture != "", reason)
+			}
+		})
 	}
 }

@@ -61,6 +61,12 @@ type frame struct {
 	Height float64 `json:"height"`
 }
 
+func (f *frame) usable() bool {
+	return f != nil && f.Width > 0 && f.Height > 0 &&
+		!math.IsInf(f.Width, 0) && !math.IsInf(f.Height, 0) &&
+		!math.IsNaN(f.X) && !math.IsInf(f.X, 0) && !math.IsNaN(f.Y) && !math.IsInf(f.Y, 0)
+}
+
 func (f frame) renderedLocalFrame() string {
 	return fmt.Sprintf("{{x: %.0f, y: %.0f, width: %.0f, height: %.0f}}", f.X, f.Y, f.Width, f.Height)
 }
@@ -83,15 +89,17 @@ type elementRecord struct {
 }
 
 type appSnapshot struct {
-	ScreenshotOmitted   bool            `json:"-"`
-	App                 appDescriptor   `json:"app"`
-	WindowTitle         string          `json:"windowTitle,omitempty"`
-	WindowBounds        *frame          `json:"windowBounds,omitempty"`
-	ScreenshotPNGBase64 string          `json:"screenshotPngBase64,omitempty"`
-	TreeLines           []string        `json:"treeLines,omitempty"`
-	FocusedSummary      string          `json:"focusedSummary,omitempty"`
-	SelectedText        string          `json:"selectedText,omitempty"`
-	Elements            []elementRecord `json:"elements,omitempty"`
+	ScreenshotOmitted     bool   `json:"-"`
+	ScreenshotUnavailable string `json:"screenshotUnavailable,omitempty"`
+	window                atspiRef
+	App                   appDescriptor   `json:"app"`
+	WindowTitle           string          `json:"windowTitle,omitempty"`
+	WindowBounds          *frame          `json:"windowBounds,omitempty"`
+	ScreenshotPNGBase64   string          `json:"screenshotPngBase64,omitempty"`
+	TreeLines             []string        `json:"treeLines,omitempty"`
+	FocusedSummary        string          `json:"focusedSummary,omitempty"`
+	SelectedText          string          `json:"selectedText,omitempty"`
+	Elements              []elementRecord `json:"elements,omitempty"`
 }
 
 func (s *appSnapshot) renderedText() string {
@@ -114,6 +122,8 @@ func (s *appSnapshot) renderedText() string {
 	lines = append(lines, s.TreeLines...)
 	if s.ScreenshotOmitted {
 		lines = append(lines, "Screenshot omitted by include_screenshot=false")
+	} else if s.ScreenshotPNGBase64 == "" {
+		lines = append(lines, "Screenshot unavailable: "+s.screenshotUnavailableReason())
 	}
 	if strings.TrimSpace(s.SelectedText) != "" {
 		lines = append(lines, "", fmt.Sprintf("Selected text: [%s]", s.SelectedText))
@@ -121,6 +131,23 @@ func (s *appSnapshot) renderedText() string {
 		lines = append(lines, "", fmt.Sprintf("The focused UI element is %s.", s.FocusedSummary))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (s *appSnapshot) screenshotUnavailableReason() string {
+	return defaultString(s.ScreenshotUnavailable, "no verified image of this window was captured")
+}
+
+func (s *appSnapshot) screenshotCoordinateError() string {
+	if s.ScreenshotOmitted {
+		return "Screenshot omitted by include_screenshot=false. Request a screenshot before using screenshot coordinates."
+	}
+	if s.ScreenshotPNGBase64 == "" {
+		return "Screenshot unavailable: " + s.screenshotUnavailableReason() + ". Screenshot-coordinate actions require a window image."
+	}
+	if !s.WindowBounds.usable() {
+		return "The screenshot has no usable window bounds. No coordinate input was sent."
+	}
+	return ""
 }
 
 func (s *appSnapshot) result() toolCallResult {
@@ -164,6 +191,8 @@ type linuxRequest struct {
 	MaxTreeNodes int            `json:"max_tree_nodes,omitempty"`
 	MaxTreeDepth int            `json:"max_tree_depth,omitempty"`
 	SkipReadBack bool           `json:"skip_read_back,omitempty"`
+
+	screenshotWindow atspiRef
 }
 
 type textLimit struct {
@@ -353,18 +382,19 @@ func (s *service) click(app, elementIndex string, x, y *float64, clickCount int,
 	if snapshot == nil {
 		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
 	}
-	if elementIndex == "" && snapshot.ScreenshotOmitted {
-		return textResult("Screenshot omitted by include_screenshot=false; request a screenshot before screenshot-coordinate actions.", true)
+	if elementIndex == "" {
+		if reason := snapshot.screenshotCoordinateError(); reason != "" {
+			return textResult(reason, true)
+		}
 	}
 	request := linuxRequest{
-		Tool:         "click",
-		App:          app,
-		X:            x,
-		Y:            y,
-		ClickCount:   clickCount,
-		MouseButton:  mouseButton,
-		ClickMethod:  clickMethod,
-		WindowBounds: snapshot.WindowBounds,
+		Tool:        "click",
+		App:         app,
+		X:           x,
+		Y:           y,
+		ClickCount:  clickCount,
+		MouseButton: mouseButton,
+		ClickMethod: clickMethod,
 	}
 	if elementIndex != "" {
 		record, err := lookupElement(snapshot, elementIndex)
@@ -372,6 +402,10 @@ func (s *service) click(app, elementIndex string, x, y *float64, clickCount int,
 			return textResult(err.Error(), true)
 		}
 		request.Element = record
+	}
+	if elementIndex == "" {
+		request.WindowBounds = snapshot.WindowBounds
+		request.screenshotWindow = snapshot.window
 	}
 	return s.actionResult(app, request)
 }
@@ -442,10 +476,12 @@ func (s *service) drag(app string, fromX, fromY, toX, toY *float64) toolCallResu
 	if snapshot == nil {
 		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
 	}
-	if snapshot.ScreenshotOmitted {
-		return textResult("Screenshot omitted by include_screenshot=false; request a screenshot before screenshot-coordinate actions.", true)
+	if reason := snapshot.screenshotCoordinateError(); reason != "" {
+		return textResult(reason, true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "drag", App: app, FromX: fromX, FromY: fromY, ToX: toX, ToY: toY, WindowBounds: snapshot.WindowBounds})
+	return s.actionResult(app, linuxRequest{Tool: "drag", App: app, FromX: fromX, FromY: fromY,
+		ToX: toX, ToY: toY, WindowBounds: snapshot.WindowBounds,
+		screenshotWindow: snapshot.window})
 }
 
 func (s *service) typeText(app, text, keyMethod string) toolCallResult {
@@ -508,7 +544,12 @@ func (s *service) actionResult(app string, request linuxRequest) toolCallResult 
 		if !response.OK {
 			return textResult(response.Error, true)
 		}
-		// Keep the last explicitly observed indexes until get_app_state refreshes them.
+		// Keep AX indexes, but an action may have changed the picture. Require a fresh observation
+		// before any later screenshot-coordinate action.
+		if snapshot := s.currentSnapshot(app); snapshot != nil {
+			snapshot.ScreenshotPNGBase64 = ""
+			snapshot.ScreenshotUnavailable = "the screen may have changed after the last action; call get_app_state again"
+		}
 		return textResult("ok", false)
 	}
 	snapshot, result := s.refreshSnapshot(app, request)
@@ -546,6 +587,7 @@ func (s *service) refreshSnapshot(app string, request linuxRequest) (*appSnapsho
 	if request.IncludeScreenshot != nil && !*request.IncludeScreenshot {
 		response.Snapshot.ScreenshotPNGBase64 = ""
 		response.Snapshot.ScreenshotOmitted = true
+		response.Snapshot.ScreenshotUnavailable = ""
 	}
 	if request.IncludeAX != nil && !*request.IncludeAX {
 		// A screenshot cannot validate AX indexes, even if the window title matches.

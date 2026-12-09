@@ -172,6 +172,23 @@ func portalRestoreTokenPath() string {
 	return filepath.Join(base, "open-computer-use", "remote-desktop-restore-token")
 }
 
+// hasRemoteDesktop tells whether the portal offers RemoteDesktop at all, asked by introspection: a diagnostic must
+// not call CreateSession, which puts a consent dialog in front of the person. A portal whose backend implements
+// ScreenCast and Screenshot only — xdg-desktop-portal-wlr, the wlroots backend — answers true to a bare connection
+// and has nothing to send key or pointer input through.
+func (p *portalBackend) hasRemoteDesktop() (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ctx, cancel := contextWithTimeout(connectTimeout)
+	defer cancel()
+	var described string
+	if err := p.conn.Object(portalDest, portalPath).
+		CallWithContext(ctx, "org.freedesktop.DBus.Introspectable.Introspect", 0).Store(&described); err != nil {
+		return false, err
+	}
+	return strings.Contains(described, `interface name="`+portalRemote+`"`), nil
+}
+
 // ensureSession starts a RemoteDesktop session with keyboard and pointer, plus a monitor ScreenCast source so pointer
 // positions can be absolute, then leads with a Shift tap and leadSettle (a fresh session drops its first key).
 func (p *portalBackend) ensureSession() error {

@@ -64,7 +64,8 @@ func TestActionWithoutReadBackPreservesObservedSnapshot(t *testing.T) {
 	t.Setenv("OPEN_COMPUTER_USE_ACTION_READ_BACK", "0")
 	s := newService()
 	requestPath := fakeRuntime(t, s, `{"ok":true}`).requestPath
-	observed := &appSnapshot{App: appDescriptor{Name: "Editor", PID: 42}, Elements: []elementRecord{{Index: 7}}}
+	observed := &appSnapshot{App: appDescriptor{Name: "Editor", PID: 42},
+		ScreenshotPNGBase64: "cG5n", Elements: []elementRecord{{Index: 7}}}
 	s.rememberSnapshot("Editor", observed)
 	result := s.pressKey("Editor", "Return", "auto")
 	if result.IsError || len(result.Content) != 1 || result.Content[0].Text != "ok" {
@@ -74,6 +75,12 @@ func TestActionWithoutReadBackPreservesObservedSnapshot(t *testing.T) {
 		if s.currentSnapshot(alias) != observed {
 			t.Fatalf("action replaced the observed snapshot for %s", alias)
 		}
+	}
+	if observed.ScreenshotPNGBase64 != "" || observed.ScreenshotUnavailable == "" {
+		t.Fatal("successful action did not invalidate its stale screenshot")
+	}
+	if _, err := lookupElement(observed, "7"); err != nil {
+		t.Fatal("screenshot invalidation discarded the still-observed AX index")
 	}
 	data, err := os.ReadFile(requestPath)
 	if err != nil {
@@ -786,5 +793,47 @@ func TestProcessRankingIgnoresDesktopNamesInArguments(t *testing.T) {
 	write("gnome-terminal-\n", "/usr/libexec/gnome-terminal-server\x00--gapplication-service\x00")
 	if rank := desktopProcessRank(processSearchText(dir)); rank != 65 {
 		t.Fatalf("Truncated comm lost argv[0] identity: %d", rank)
+	}
+}
+
+func TestUnavailableScreenshotBlocksCoordinatesButAllowsElementActions(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit omission=%v", explicit), func(t *testing.T) {
+			s := newService()
+			fake := fakeRuntime(t, s, `{"ok":true,"snapshot":{"app":{"name":"Editor","pid":42},"windowTitle":"Editor","windowBounds":{"x":5,"y":8,"width":300,"height":200},"screenshotUnavailable":"capture could not be verified","elements":[{"index":7}],"treeLines":["0 frame Editor Frame: {x: 0, y: 0, width: 300, height: 200}"]}}`)
+			args := map[string]any{"app": "Editor"}
+			want := "Screenshot unavailable: capture could not be verified"
+			if explicit {
+				args["include_screenshot"] = false
+				want = "Screenshot omitted by include_screenshot=false"
+			}
+			result := s.callTool("get_app_state", args)
+			if result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, want) {
+				t.Fatalf("unexpected snapshot result: %#v", result)
+			}
+			if got := s.currentSnapshot("Editor").ScreenshotOmitted; got != explicit {
+				t.Fatalf("ScreenshotOmitted = %v, want %v", got, explicit)
+			}
+			if got := s.currentSnapshot("Editor").ScreenshotPNGBase64; got != "" {
+				t.Fatalf("expected no screenshot in source response, got %q", got)
+			}
+			x, y := 10.0, 20.0
+			for _, action := range []toolCallResult{
+				s.click("Editor", "", &x, &y, 1, "left", "auto"),
+				s.drag("Editor", &x, &y, &y, &x),
+			} {
+				if !action.IsError || !strings.Contains(action.Content[0].Text, want) {
+					t.Fatalf("expected refusal before coordinate dispatch: %#v", action)
+				}
+			}
+			data, err := os.ReadFile(fake.requestPath)
+			if err != nil || !strings.Contains(string(data), `"tool":"get_app_state"`) {
+				t.Fatalf("coordinate action reached runtime: %s, %v", data, err)
+			}
+			t.Setenv("OPEN_COMPUTER_USE_ACTION_READ_BACK", "0")
+			if result := s.click("Editor", "7", nil, nil, 1, "left", "accessibility"); result.IsError {
+				t.Fatalf("element action was denied: %#v", result)
+			}
+		})
 	}
 }

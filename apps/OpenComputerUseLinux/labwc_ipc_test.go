@@ -119,7 +119,7 @@ func TestReadLabwcViews(t *testing.T) {
 		t.Fatalf("find by PID 1234 failed: %v", v)
 	}
 
-	v = findLabwcView(readDoc, "BiBit", "", 0)
+	v = findLabwcView(readDoc, "BiBit 悬浮球", "", 0)
 	if v == nil || v.PID != 5678 {
 		t.Fatalf("find by title failed: %v", v)
 	}
@@ -127,5 +127,64 @@ func TestReadLabwcViews(t *testing.T) {
 	v = findLabwcView(readDoc, "", "qterminal", 0)
 	if v == nil || v.PID != 1234 {
 		t.Fatalf("find by app_id failed: %v", v)
+	}
+}
+
+func TestFindLabwcViewDisambiguatesSamePID(t *testing.T) {
+	for _, firstVisible := range []bool{true, false} {
+		doc := &labwcViewsDocument{Views: []labwcView{
+			{ID: 1, PID: 1234, Title: "Other", AppID: "editor", Visible: firstVisible},
+			{ID: 2, PID: 1234, Title: "Target", AppID: "editor", Visible: true},
+			{ID: 3, PID: 5678, Title: "Target", AppID: "editor", Visible: true},
+		}}
+		match := findLabwcView(doc, "Target", "editor", 1234)
+		if match == nil || match.ID != 2 || !match.Visible {
+			t.Fatalf("first visible=%v: selected wrong view: %v", firstVisible, match)
+		}
+		if match := findLabwcView(doc, "", "editor", 1234); match != nil {
+			t.Fatalf("PID and app ID matched more than one window: %v", match)
+		}
+		if match := findLabwcView(doc, "Target", "", 9999); match != nil {
+			t.Fatalf("matched a different process: %v", match)
+		}
+		if match := findLabwcView(doc, "Targ", "", 1234); match != nil {
+			t.Fatalf("matched a title fragment: %v", match)
+		}
+		doc.Views[0].Title = "Target"
+		if match := findLabwcView(doc, "Target", "editor", 1234); match != nil {
+			t.Fatalf("visibility must not break a tie between identical titles: %v", match)
+		}
+	}
+}
+
+func TestLabwcElementCoordinatesUseContentOrigin(t *testing.T) {
+	t.Cleanup(sessionKindForTest("wayland"))
+	bus := startFakeBus(t, "")
+	app := newFakeApp(t, bus, "qt")
+	app.add(t, &fakeNode{path: "/f/window", name: "Editor"})
+	window := bus.client(t).node(app.name, "/f/window")
+
+	snapshot := labwcViewsDocument{Views: []labwcView{{
+		PID: os.Getpid(), Title: "Editor", Visible: true,
+		Frame:   labwcBox{X: 100, Y: 50, Width: 402, Height: 327},
+		Content: labwcBox{X: 101, Y: 76, Width: 400, Height: 300},
+	}}}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "views.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LABWC_COMPUTER_USE_VIEWS_PATH", path)
+
+	bounds, fromLabwc := windowScreenFrame(window, os.Getpid())
+	if !fromLabwc || bounds == nil || *bounds != (frame{X: 101, Y: 76, Width: 400, Height: 300}) {
+		t.Fatalf("expected client-area bounds from labwc, got %v, %v", bounds, fromLabwc)
+	}
+	element := &elementRecord{Frame: &frame{X: 7, Y: 8, Width: 20, Height: 10}}
+	if x, y, err := screenPoint(bounds, element, nil, nil); err != nil || x != 118 || y != 89 {
+		t.Fatalf("client-relative element center = %d,%d (%v), want 118,89", x, y, err)
 	}
 }

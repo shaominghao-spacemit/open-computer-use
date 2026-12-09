@@ -64,18 +64,18 @@ func resolveElement(client *atspiClient, app appInfo, record *elementRecord) (*a
 }
 
 func screenPoint(window *frame, record *elementRecord, x, y *float64) (int, int, error) {
-	if record != nil && record.Frame != nil && window != nil {
+	if record != nil {
+		if !record.Frame.usable() || !window.usable() {
+			return 0, 0, refusal(codeStateUnavailable, "the element has no confirmed on-screen position, so nothing was sent")
+		}
 		return int(math.Round(window.X + record.Frame.X + record.Frame.Width/2)),
 			int(math.Round(window.Y + record.Frame.Y + record.Frame.Height/2)), nil
 	}
 	if x == nil || y == nil {
-		if record != nil {
-			return 0, 0, refusal(codeStateUnavailable, "the element has no on-screen frame, so it cannot be clicked by position")
-		}
 		return 0, 0, refusal(codeInvalidArgs, "coordinate action requires x/y")
 	}
-	if window == nil {
-		return 0, 0, refusal(codeStateUnavailable, "coordinate action requires window bounds")
+	if !window.usable() {
+		return 0, 0, refusal(codeStateUnavailable, "the screenshot has no confirmed window origin, so nothing was sent")
 	}
 	return int(math.Round(window.X + *x)), int(math.Round(window.Y + *y)), nil
 }
@@ -146,9 +146,13 @@ func resolveAction(client *atspiClient, request linuxRequest) (actionTarget, err
 		return actionTarget{}, err
 	}
 	window = inputWindow(window, element)
-	bounds := request.WindowBounds
-	if bounds == nil {
-		bounds = windowScreenFrame(window, app.pid)
+	bounds, fromLabwc := windowScreenFrame(window, app.pid)
+	if request.Element == nil && (request.Tool == "click" || request.Tool == "drag") {
+		if fromLabwc || request.screenshotWindow != window.ref() || !request.WindowBounds.usable() ||
+			!bounds.usable() || *bounds != *request.WindowBounds {
+			return actionTarget{}, refusal(codeStale, "the window or its screen bounds no longer match the screenshot. Read the window again before using coordinates")
+		}
+		bounds = request.WindowBounds
 	}
 	if err := menuStillOpen(element); err != nil {
 		return actionTarget{}, err

@@ -970,22 +970,36 @@ func composedText(children []*accessible, textLimit int) string {
 // link.open, menu.popup) on every plain label; those are dropped there.
 var gtk4LabelPlumbing = []string{"clipboard.", "selection.", "link.", "menu.popup"}
 
-// windowScreenFrame is the window's frame in screen coordinates. AT-SPI screen
-// positions are unreliable (GTK4 always says 0,0; Wayland toolkits do not know
-// theirs), so the window system is asked first: EWMH on X11, GNOME Shell on
-// Wayland.
-func windowScreenFrame(window *accessible, pid int) *frame {
+// windowScreenFrame returns the screen bounds used for window-relative coordinates.
+// For labwc these describe the client area and cannot establish occlusion.
+func windowScreenFrame(window *accessible, pid int) (*frame, bool) {
 	pid = windowOwnerPID(window, pid)
 	bounds := window.Extents()
 	if isWaylandSession() {
+		if doc, err := readLabwcViews(); err == nil {
+			title := ""
+			if window != nil {
+				title = window.Name()
+			}
+			if v := findLabwcView(doc, title, "", pid); v != nil && v.Visible && !v.Minimized && !v.Shaded && v.Content.Width > 0 && v.Content.Height > 0 {
+				f := frame{
+					X:      float64(v.Content.X),
+					Y:      float64(v.Content.Y),
+					Width:  float64(v.Content.Width),
+					Height: float64(v.Content.Height),
+				}
+				return &f, true
+			}
+			return nil, true
+		}
 		if frames, err := gnomeShellWindows(); err == nil {
 			if shell, ok := frames[pid]; ok {
-				return &shell
+				return &shell, false
 			}
 		}
-		// A Wayland toolkit does not know where its window is (it says 0,0), so without GNOME Shell's frame the window
+		// A Wayland toolkit does not know where its window is (it says 0,0), so without a compositor frame export the window
 		// has no screen frame: nothing is clicked or cut from the screen at a guessed place.
-		return nil
+		return nil, false
 	}
 	if x, err := sharedX11(); err == nil {
 		match, err := x11WindowFor(x, window, pid)
@@ -996,15 +1010,15 @@ func windowScreenFrame(window *accessible, pid int) *frame {
 				// size takes the shadow in.
 				result.Width, result.Height = bounds.Width, bounds.Height
 			}
-			return &result
+			return &result, false
 		}
 		// Twins nothing tells apart share no rectangle: the toolkit's own position stands only where it is a true
 		// screen position.
 		if !window.c.screenPositionsHold(window.Dest) {
-			return nil
+			return nil, false
 		}
 	}
-	return bounds
+	return bounds, false
 }
 
 // findFocused walks the window for the focused element (outside the rendered

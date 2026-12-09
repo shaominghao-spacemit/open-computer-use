@@ -103,6 +103,7 @@ type fakeNode struct {
 	index      int32
 	text       string
 	noFrame    bool // GetExtents answers an empty frame (a hidden widget)
+	grabFocus  bool // GrabFocus may succeed without changing ACTIVE
 	offMark    bool // GetExtents answers GTK3's off-screen mark: INT32_MIN with a real size
 	// insert decides an InsertText: whether the bridge answers true and whether the text changes.
 	insert func(n *fakeNode, offset int32, text string, length int32) bool
@@ -219,6 +220,7 @@ func (f *fakeApp) add(t *testing.T, n *fakeNode) *fakeNode {
 			},
 		},
 		atspiPrefix + "Component": {
+			"GrabFocus": func() (bool, *dbus.Error) { return n.grabFocus, f.answer("Component.GrabFocus") },
 			"GetExtents": func(uint32) (struct{ X, Y, W, H int32 }, *dbus.Error) {
 				if n.noFrame {
 					return struct{ X, Y, W, H int32 }{0, 0, 0, 0}, f.answer("Component.GetExtents")

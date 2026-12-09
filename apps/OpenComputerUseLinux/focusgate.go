@@ -110,6 +110,9 @@ type inputTarget struct {
 	id     xproto.Window
 	bounds frame
 	window *accessible
+	// Recheck the same Wayland handle before later chunks of keyboard input.
+	toplevel *toplevelBackend
+	handle   uint32
 }
 
 // focusWindow makes the app's window the active one and proves it, before keys: the window manager names it and its
@@ -141,10 +144,24 @@ func activate(app appInfo, window *accessible, frame bool) (inputTarget, error) 
 		if target.x.ActiveWindow() != target.id {
 			target.x.Activate(target.id)
 		}
-	} else if window != nil && !window.States().has(stateActive) {
-		window.GrabFocus()
+		return target, target.await(frame)
 	}
-	return target, target.await(frame || target.x == nil)
+	if window.States().has(stateActive) {
+		return target, nil
+	}
+	if isWaylandSession() {
+		if backend, err := sharedToplevel(); err == nil {
+			if handle, err := backend.activateWindow(window.Name(), app.name); err == nil && handle != 0 {
+				target.toplevel, target.handle = backend, handle
+				return target, nil
+			}
+		}
+	}
+	// An accepted GrabFocus request is insufficient. Wait for the window to report ACTIVE.
+	if !window.GrabFocus() {
+		return target, refusal(codeStateUnavailable, "cannot confirm that the target window has keyboard focus; nothing was sent")
+	}
+	return target, target.await(true)
 }
 
 // locateWindow is the app's window as input sees it, without making it active: what a wheel scroll needs, which goes
@@ -154,7 +171,10 @@ func locateWindow(app appInfo, window *accessible) (inputTarget, error) {
 	if !sameProcess(app.pid, app.start) {
 		return target, refusalf(codeStale, "%s (pid %d) has exited and the pid now belongs to another process; nothing was sent", app.name, app.pid)
 	}
-	if x, err := sharedX11(); err == nil && !isWaylandSession() && window != nil {
+	if isWaylandSession() || window == nil {
+		return target, nil
+	}
+	if x, err := sharedX11(); err == nil {
 		w, err := x11WindowFor(x, window, app.pid)
 		if err != nil {
 			return target, err
@@ -201,7 +221,14 @@ func (t inputTarget) active() bool {
 	if t.x != nil && t.x.ActiveWindow() != t.id {
 		return false
 	}
-	return t.window == nil || t.window.States().has(stateActive)
+	if t.toplevel != nil {
+		return t.toplevel.refresh() == nil && t.toplevel.handleActive(t.handle)
+	}
+	if t.window == nil {
+		return false
+	}
+	states, err := t.window.statesRead()
+	return err == nil && states.has(stateActive)
 }
 
 // stillActive refuses the next part of an input that the target no longer receives: the focus moved since the

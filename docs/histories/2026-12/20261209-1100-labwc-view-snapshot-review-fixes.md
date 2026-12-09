@@ -18,3 +18,15 @@
   - On K3DEB1-3, ASAN/UBSAN enabled build succeeds and Meson test suite passes 6/6.
   - On K3DEB1-3, the isolated helper suite passes including the new UTF-8 test; two concurrent headless compositor instances produce distinct 0600 snapshot files, and one instance's shutdown leaves the other's file intact.
 - **Limitations**: The snapshot intentionally does not contain the complete Wayland scene graph, actual scene z-order, or occlusion data. Screenshot crop remains a screen-region capture and may include covering content.
+
+## Follow-up review
+
+- Require a unique window match after applying the process ID and exact title when supplied.
+- Omit the image when window capture is unverified. Labwc geometry remains available for coordinate mapping. Single-window requests do not run grim.
+- Use metadata from the successfully published inode for shutdown cleanup. A pre-existing or replacement FIFO is left intact.
+
+## Screenshot coordinates and keyboard focus
+
+- Report unavailable screenshots separately from explicit opt-out. Coordinate clicks and drags require a screenshot and recheck its window identity and bounds before dispatch.
+- Map AT-SPI positions from the labwc client area.
+- Require confirmed activation before sending Wayland keyboard input. Regression tests use isolated D-Bus and Wayland fixtures, including an accepted focus request that leaves the window inactive.
