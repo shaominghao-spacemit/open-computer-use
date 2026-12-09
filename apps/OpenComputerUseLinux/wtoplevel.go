@@ -1,10 +1,7 @@
 package main
 
-// Window activation on a wlroots compositor through zwlr_foreign_toplevel_management_v1. A Wayland session gives no
-// other program a way to make a window active: EWMH needs an X server, and the AT-SPI grab_focus does nothing to a
-// Wayland toplevel, so a key would be typed into whatever happened to be focused — measured on labwc 0.9.3, a
-// freshly launched qterminal never became active and wtype typed into nothing. The protocol both asks for the
-// activation and reports whether the compositor granted it, which is the proof the focus gate needs.
+// Window activation through zwlr_foreign_toplevel_management_v1. The activated
+// state is not proof of the seat's keyboard focus and does not authorize key delivery.
 
 import (
 	"errors"

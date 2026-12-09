@@ -240,3 +240,36 @@ func TestWindowPictureRequiresVerifiedWaylandBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestWaylandPointerFallbackFailsClosedWithoutEvents(t *testing.T) {
+	t.Cleanup(sessionKindForTest("wayland"))
+	compositor := newFakeCompositor(t, 800, 600, true)
+	compositor.pointAt(t)
+	bus := startFakeBus(t, "")
+	peer := newFakeApp(t, bus, "gtk")
+	peer.add(t, &fakeNode{path: "/f/window", name: "Editor", states: states(stateActive, stateShowing, stateVisible)})
+	peer.add(t, &fakeNode{path: "/f/control", name: "Control", parent: "/f/window"})
+	client := bus.client(t)
+	window, element := client.node(peer.name, "/f/window"), client.node(peer.name, "/f/control")
+	bounds := &frame{X: 10, Y: 20, Width: 120, Height: 80}
+	request := linuxRequest{Element: &elementRecord{Index: 7, Frame: &frame{X: 5, Y: 5, Width: 40, Height: 20}}}
+	_, err := performClick(appInfo{}, window, bounds, request, element)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify the surface under the pointer") {
+		t.Fatalf("element click fallback = %v", err)
+	}
+	request.Direction = "down"
+	_, err = performScroll(appInfo{}, window, bounds, request, element)
+	if err == nil || !strings.Contains(err.Error(), "scroll receiver cannot be verified") {
+		t.Fatalf("scroll fallback = %v", err)
+	}
+	if events := compositor.pointerEvents(1, 75*time.Millisecond); len(events) != 0 {
+		t.Fatalf("unverified input sent pointer events: %+v", events)
+	}
+}
+
+func TestWaylandPointerReceiverCheckFailsClosed(t *testing.T) {
+	t.Cleanup(sessionKindForTest("wayland"))
+	if err := (inputTarget{}).pointerReaches(100, 100); err == nil || !strings.Contains(err.Error(), "cannot verify what is under the pointer") {
+		t.Fatalf("Wayland pointer receiver check = %v", err)
+	}
+}

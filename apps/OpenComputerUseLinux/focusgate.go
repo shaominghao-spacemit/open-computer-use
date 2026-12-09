@@ -110,9 +110,6 @@ type inputTarget struct {
 	id     xproto.Window
 	bounds frame
 	window *accessible
-	// Recheck the same Wayland handle before later chunks of keyboard input.
-	toplevel *toplevelBackend
-	handle   uint32
 }
 
 // focusWindow makes the app's window the active one and proves it, before keys: the window manager names it and its
@@ -133,6 +130,10 @@ func activate(app appInfo, window *accessible, frame bool) (inputTarget, error) 
 	if window == nil {
 		return inputTarget{}, refusalf(codeStateUnavailable, "%s has no window to send input to; nothing was sent", app.name)
 	}
+	if isWaylandSession() {
+		// Activation and toolkit ACTIVE do not identify the seat's keyboard recipient.
+		return inputTarget{}, refusal(codeStateUnavailable, "the Wayland keyboard receiver cannot be verified; no global input was sent")
+	}
 	if app.name != "gnome-shell" {
 		leaveGnomeOverview()
 	}
@@ -146,18 +147,10 @@ func activate(app appInfo, window *accessible, frame bool) (inputTarget, error) 
 		}
 		return target, target.await(frame)
 	}
+
 	if window.States().has(stateActive) {
 		return target, nil
 	}
-	if isWaylandSession() {
-		if backend, err := sharedToplevel(); err == nil {
-			if handle, err := backend.activateWindow(window.Name(), app.name); err == nil && handle != 0 {
-				target.toplevel, target.handle = backend, handle
-				return target, nil
-			}
-		}
-	}
-	// An accepted GrabFocus request is insufficient. Wait for the window to report ACTIVE.
 	if !window.GrabFocus() {
 		return target, refusal(codeStateUnavailable, "cannot confirm that the target window has keyboard focus; nothing was sent")
 	}
@@ -221,10 +214,7 @@ func (t inputTarget) active() bool {
 	if t.x != nil && t.x.ActiveWindow() != t.id {
 		return false
 	}
-	if t.toplevel != nil {
-		return t.toplevel.refresh() == nil && t.toplevel.handleActive(t.handle)
-	}
-	if t.window == nil {
+	if isWaylandSession() || t.window == nil {
 		return false
 	}
 	states, err := t.window.statesRead()
@@ -243,8 +233,11 @@ func (t inputTarget) stillActive(sent string) error {
 // pointerReaches refuses a click at screen point (px, py) that would land on something else: outside the target
 // window, or on another window stacked over it there.
 func (t inputTarget) pointerReaches(px, py int) error {
+	if isWaylandSession() {
+		return refusal(codeStateUnavailable, "the compositor cannot verify what is under the pointer, so no physical pointer input was sent")
+	}
 	if t.x == nil {
-		return nil
+		return refusal(codeStateUnavailable, "the pointer receiver cannot be verified, so no physical pointer input was sent")
 	}
 	return reaches(t.x.Windows(), t.id, t.bounds, px, py)
 }

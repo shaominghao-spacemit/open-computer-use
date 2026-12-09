@@ -1,7 +1,10 @@
 package main
 
-// A compositor stand-in for the virtual pointer: it speaks the Wayland wire format on its own, so what the runtime
-// puts on the socket is checked against the protocol rather than against the runtime's own encoder.
+// A compositor stand-in for the virtual pointer and xdg-output: it speaks the Wayland wire format on its own, so what
+// the runtime puts on the socket is checked against the protocol rather than against the runtime's own encoder. Each
+// output is described in both coordinate spaces on purpose — wl_output's physical mode with an integer scale and a
+// transform (which the runtime must not derive the layout from) and zxdg_output_v1's already turned and scaled logical
+// rectangle (which it must use) — so a test where one stands in for the other fails.
 
 import (
 	"encoding/binary"
@@ -88,27 +91,75 @@ func (m recordedMessage) uints() []uint32 {
 	return values
 }
 
+// fakePanel is one output the stand-in advertises. The two coordinate spaces are deliberately different, so a test can
+// tell which one the runtime used: logical is what zxdg_output_v1 reports, mode and scale are what wl_output says.
+type fakePanel struct {
+	// x, y, width and height are the rectangle zxdg_output_v1 reports: the output's place in the global logical space
+	// with the rotation and the scale already applied.
+	x, y, width, height int
+	// modeW, modeH, scale and transform are what wl_output says: a physical mode, an integer scale and a transform.
+	// A real compositor sends them, so the stand-in does too, but they cannot describe fractional scaling.
+	modeW, modeH int
+	scale        int
+	transform    int
+	// silent leaves this output's xdg_output without a rectangle: the compositor will not place it.
+	silent bool
+}
+
+// wholeScreen is one monitor covering everything at scale 1, the ordinary single-monitor case.
+func wholeScreen(width, height int) fakePanel {
+	return fakePanel{x: 0, y: 0, width: width, height: height, modeW: width, modeH: height, scale: 1}
+}
+
+// compositorOption withdraws a global from the stand-in before it starts accepting connections.
+type compositorOption func(*fakeCompositor)
+
+// withoutVirtualPointer withdraws zwlr_virtual_pointer_manager_v1.
+func withoutVirtualPointer() compositorOption {
+	return func(f *fakeCompositor) { f.virtualPointer = false }
+}
+
+// withoutLogicalLayout withdraws zxdg_output_manager_v1.
+func withoutLogicalLayout() compositorOption { return func(f *fakeCompositor) { f.xdgOutputs = false } }
+
 type fakeCompositor struct {
-	t      *testing.T
-	dir    string
-	width  int
-	height int
-	// manager, seat and output are what the registry advertises.
-	manager bool
+	t   *testing.T
+	dir string
+	// panels are the outputs the registry advertises, in order. A test replaces them with setPanels between calls to
+	// model a monitor rescaled or an output that stops being placed.
+	panels []fakePanel
+	// virtualPointer and xdgOutputs are the globals this compositor offers.
+	virtualPointer bool
+	xdgOutputs     bool
 
 	mu       sync.Mutex
 	recorded []recordedMessage
-	// pointer is the object id the client created its virtual pointer as.
-	pointer   uint32
-	managerID uint32
-	errors    []string
+
+	errors []string
 }
 
+// newFakeCompositor is the common one-monitor compositor: an output of width x height at scale 1, both globals. The
+// manager flag is the zwlr_virtual_pointer_manager_v1 global, which is what a compositor that cannot place a pointer
+// withdraws.
 func newFakeCompositor(t *testing.T, width, height int, manager bool) *fakeCompositor {
+	var options []compositorOption
+	if !manager {
+		options = append(options, withoutVirtualPointer())
+	}
+	return newFakeCompositorWith(t, []fakePanel{wholeScreen(width, height)}, options...)
+}
+
+// newFakeCompositorWith is a compositor with the given outputs.
+func newFakeCompositorWith(t *testing.T, panels []fakePanel, options ...compositorOption) *fakeCompositor {
 	t.Helper()
-	dir := t.TempDir()
-	compositor := &fakeCompositor{t: t, dir: dir, width: width, height: height, manager: manager}
-	listener, err := net.Listen("unix", filepath.Join(dir, "wayland-test"))
+	compositor := &fakeCompositor{
+		t: t, dir: t.TempDir(), panels: panels,
+		virtualPointer: true, xdgOutputs: true,
+	}
+	for _, option := range options {
+		option(compositor)
+	}
+	listener, err := net.Listen("unix", filepath.Join(compositor.dir, "wayland-test"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +179,8 @@ func newFakeCompositor(t *testing.T, width, height int, manager bool) *fakeCompo
 // serve answers what the client asks for and records everything.
 func (f *fakeCompositor) serve(conn net.Conn) {
 	defer conn.Close()
-	registry := uint32(0)
+	var registry, manager, xdgManager, pointer uint32
+	outputs := make(map[uint32]int)
 	for {
 		header := make([]byte, 8)
 		if _, err := io.ReadFull(conn, header); err != nil {
@@ -145,9 +197,11 @@ func (f *fakeCompositor) serve(conn net.Conn) {
 			return
 		}
 		message := recordedMessage{object: binary.LittleEndian.Uint32(header), opcode: uint16(word), args: args}
-		f.mu.Lock()
-		f.recorded = append(f.recorded, message)
-		f.mu.Unlock()
+		if pointer != 0 && message.object == pointer {
+			f.mu.Lock()
+			f.recorded = append(f.recorded, message)
+			f.mu.Unlock()
+		}
 		switch {
 		case message.object == wlDisplayID && message.opcode == wlDisplayGetRegistry:
 			reader := &serverReader{buf: args}
@@ -159,52 +213,105 @@ func (f *fakeCompositor) serve(conn net.Conn) {
 			conn.Write(serverMessage(callback, wlCallbackDone, serverUint(1)))
 		case message.object == registry && message.opcode == wlRegistryBind:
 			reader := &serverReader{buf: args}
-			reader.uint() // global name
+			name := reader.uint()
 			iface := reader.text()
 			reader.uint() // version
 			id := reader.uint()
 			switch iface {
 			case "wl_output":
-				f.describeOutput(conn, id)
+				index := int(name) - outputGlobalBase
+				outputs[id] = index
+				f.describeOutput(conn, id, index)
 			case "wl_seat":
 				conn.Write(serverMessage(id, wlSeatCapabilities, serverUint(1))) // a pointer
 			case "zwlr_virtual_pointer_manager_v1":
-				f.mu.Lock()
-				f.managerID = id
-				f.mu.Unlock()
+				manager = id
+			case xdgOutputManagerIface:
+				xdgManager = id
 			}
-		case message.opcode == vlrCreatePointer && message.object == f.managerOf():
+		case message.opcode == vlrCreatePointer && manager != 0 && message.object == manager:
 			reader := &serverReader{buf: args}
 			reader.uint() // seat
-			pointer := reader.uint()
-			f.mu.Lock()
-			f.pointer = pointer
-			f.mu.Unlock()
+			pointer = reader.uint()
+		case xdgManager != 0 && message.object == xdgManager && message.opcode == 1:
+			reader := &serverReader{buf: args}
+			xdg := reader.uint()
+			output := reader.uint()
+			if index, ok := outputs[output]; ok {
+				f.describeLogicalOutput(conn, xdg, index)
+			}
 		}
 	}
 }
 
-func (f *fakeCompositor) managerOf() uint32 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.managerID
-}
+// The registry names the stand-in uses: one per non-output global, and outputGlobalBase per panel.
+const (
+	seatGlobal           = 1
+	xdgManagerGlobal     = 3
+	virtualPointerGlobal = 4
+	outputGlobalBase     = 10
+)
 
 func (f *fakeCompositor) advertise(conn net.Conn, registry uint32) {
-	conn.Write(serverMessage(registry, wlRegistryGlobal, serverUint(1), serverText("wl_seat"), serverUint(7)))
-	conn.Write(serverMessage(registry, wlRegistryGlobal, serverUint(2), serverText("wl_output"), serverUint(4)))
-	if f.manager {
-		conn.Write(serverMessage(registry, wlRegistryGlobal, serverUint(3), serverText("zwlr_virtual_pointer_manager_v1"), serverUint(2)))
+	f.mu.Lock()
+	panels := append([]fakePanel(nil), f.panels...)
+	f.mu.Unlock()
+	conn.Write(serverMessage(registry, wlRegistryGlobal, serverUint(seatGlobal), serverText("wl_seat"), serverUint(7)))
+	for i := range panels {
+		conn.Write(serverMessage(registry, wlRegistryGlobal, serverUint(uint32(outputGlobalBase+i)), serverText("wl_output"), serverUint(4)))
+	}
+	if f.xdgOutputs {
+		conn.Write(serverMessage(registry, wlRegistryGlobal, serverUint(xdgManagerGlobal), serverText(xdgOutputManagerIface), serverUint(3)))
+	}
+	if f.virtualPointer {
+		conn.Write(serverMessage(registry, wlRegistryGlobal, serverUint(virtualPointerGlobal), serverText("zwlr_virtual_pointer_manager_v1"), serverUint(2)))
 	}
 }
 
-func (f *fakeCompositor) describeOutput(conn net.Conn, id uint32) {
+// describeOutput sends what wl_output says about a panel: its physical mode, integer scale and transform. The runtime
+// must not derive the layout from these — that is what the logical rectangle is for — but a real compositor sends
+// them, so the stand-in does too.
+func (f *fakeCompositor) describeOutput(conn net.Conn, id uint32, index int) {
+	f.mu.Lock()
+	var panel fakePanel
+	ok := index >= 0 && index < len(f.panels)
+	if ok {
+		panel = f.panels[index]
+	}
+	f.mu.Unlock()
+	if !ok {
+		return
+	}
 	conn.Write(serverMessage(id, wlOutputGeometry,
 		serverInt(0), serverInt(0), serverInt(300), serverInt(200), serverInt(0),
-		serverText("fake"), serverText("panel"), serverInt(0)))
+		serverText("fake"), serverText("panel"), serverInt(int32(panel.transform))))
 	conn.Write(serverMessage(id, wlOutputMode,
-		serverUint(1), serverInt(int32(f.width)), serverInt(int32(f.height)), serverInt(60000)))
-	conn.Write(serverMessage(id, wlOutputScale, serverInt(1)))
+		serverUint(1), serverInt(int32(panel.modeW)), serverInt(int32(panel.modeH)), serverInt(60000)))
+	conn.Write(serverMessage(id, wlOutputScale, serverInt(int32(panel.scale))))
+}
+
+// describeLogicalOutput sends the logical rectangle of the output a get_xdg_output names, or nothing when the panel is
+// silent: an output the compositor never placed.
+func (f *fakeCompositor) describeLogicalOutput(conn net.Conn, xdg uint32, index int) {
+	f.mu.Lock()
+	var panel fakePanel
+	ok := index >= 0 && index < len(f.panels)
+	if ok {
+		panel = f.panels[index]
+	}
+	f.mu.Unlock()
+	if !ok || panel.silent {
+		return
+	}
+	conn.Write(serverMessage(xdg, xdgOutputLogicalPosition, serverInt(int32(panel.x)), serverInt(int32(panel.y))))
+	conn.Write(serverMessage(xdg, xdgOutputLogicalSize, serverInt(int32(panel.width)), serverInt(int32(panel.height))))
+}
+
+// setPanels replaces the outputs between calls, as a compositor does when a monitor is rescaled or stops being placed.
+func (f *fakeCompositor) setPanels(panels ...fakePanel) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.panels = panels
 }
 
 func (f *fakeCompositor) fail(message string) {
@@ -219,13 +326,7 @@ func (f *fakeCompositor) pointerEvents(want int, within time.Duration) []recorde
 	deadline := time.Now().Add(within)
 	for {
 		f.mu.Lock()
-		pointer := f.pointer
-		var events []recordedMessage
-		for _, message := range f.recorded {
-			if message.object == pointer && pointer != 0 {
-				events = append(events, message)
-			}
-		}
+		events := append([]recordedMessage(nil), f.recorded...)
 		problems := append([]string(nil), f.errors...)
 		f.mu.Unlock()
 		for _, problem := range problems {
@@ -236,6 +337,20 @@ func (f *fakeCompositor) pointerEvents(want int, within time.Duration) []recorde
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
+}
+
+// absoluteMotions is every motion_absolute the client sent on its virtual pointer: a compositor without a complete
+// logical layout must receive none at all.
+func (f *fakeCompositor) absoluteMotions() []recordedMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var motions []recordedMessage
+	for _, message := range f.recorded {
+		if message.opcode == vlrMotionAbsolute {
+			motions = append(motions, message)
+		}
+	}
+	return motions
 }
 
 // pointAt makes this process talk to the stand-in.
@@ -304,6 +419,58 @@ func TestVirtualPointerClicksWhereTheScreenshotSays(t *testing.T) {
 	}
 	if events[4].opcode != vlrButton || events[4].uints()[2] != pointerButtonReleased {
 		t.Fatalf("release %+v", events[4].uints())
+	}
+}
+
+// A 1920x1080 monitor at 1.25 scale is 1536x864 in the logical space a screenshot and a click are measured in. The
+// mode and the integer wl_output scale (2 here) would give 960x540, so the runtime must take xdg-output's rectangle
+// and neither divide the mode by the scale nor infer a size from them.
+func TestVirtualPointerUsesTheLogicalSizeOfAFractionalScale(t *testing.T) {
+	compositor := newFakeCompositorWith(t, []fakePanel{{
+		x: 0, y: 0, width: 1536, height: 864,
+		modeW: 1920, modeH: 1080, scale: 2,
+	}})
+	compositor.pointAt(t)
+	pointer, err := sharedVpointer()
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	if pointer.width != 1536 || pointer.height != 864 {
+		t.Fatalf("screen %dx%d, want the logical 1536x864", pointer.width, pointer.height)
+	}
+	if err := pointer.Click(300, 200, "left", 1); err != nil {
+		t.Fatalf("Click: %v", err)
+	}
+	events := compositor.pointerEvents(6, 3*time.Second)
+	if len(events) != 6 {
+		t.Fatalf("%d events, want 6: %+v", len(events), events)
+	}
+	if got := events[0].uints(); events[0].opcode != vlrMotionAbsolute || len(got) < 5 || got[1] != 300 || got[2] != 200 || got[3] != 1536 || got[4] != 864 {
+		t.Fatalf("motion_absolute arguments %v, want the point and the 1536x864 logical extent", got)
+	}
+}
+
+// xdg-output already applies the rotation: 1920x1080 turned 90 degrees is 1080x1920, and the runtime must take that
+// size as it is instead of turning the mode a second time (which would give 1920x1080 again).
+func TestVirtualPointerUsesTheTurnedLogicalSize(t *testing.T) {
+	compositor := newFakeCompositorWith(t, []fakePanel{{
+		x: 0, y: 0, width: 1080, height: 1920,
+		modeW: 1920, modeH: 1080, scale: 1, transform: 1, // 90 degrees
+	}})
+	compositor.pointAt(t)
+	pointer, err := sharedVpointer()
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	if pointer.width != 1080 || pointer.height != 1920 {
+		t.Fatalf("screen %dx%d, want the logical 1080x1920 of a turned output", pointer.width, pointer.height)
+	}
+	if err := pointer.Click(500, 1500, "left", 1); err != nil {
+		t.Fatalf("Click: %v", err)
+	}
+	events := compositor.pointerEvents(6, 3*time.Second)
+	if got := events[0].uints(); events[0].opcode != vlrMotionAbsolute || len(got) < 5 || got[1] != 500 || got[2] != 1500 || got[3] != 1080 || got[4] != 1920 {
+		t.Fatalf("motion_absolute arguments %v, want the point and the 1080x1920 logical extent", got)
 	}
 }
 
@@ -408,6 +575,147 @@ func TestVirtualPointerRefusesAPointOffScreen(t *testing.T) {
 	}
 	if events := compositor.pointerEvents(1, 150*time.Millisecond); len(events) != 0 {
 		t.Fatalf("a refused point still sent %+v", events)
+	}
+}
+
+// A compositor that does not advertise zxdg_output_manager_v1 cannot say where its screens are in logical space. The
+// path is unavailable instead of inferred from the physical mode, so the caller's next input path gets its turn.
+func TestVirtualPointerWithoutALogicalLayoutIsUnavailable(t *testing.T) {
+	compositor := newFakeCompositorWith(t, []fakePanel{wholeScreen(800, 600)}, withoutLogicalLayout())
+	compositor.pointAt(t)
+	if _, err := sharedVpointer(); err == nil {
+		t.Fatal("a compositor without xdg-output produced a backend")
+	} else if !strings.Contains(err.Error(), "zxdg_output_manager_v1") {
+		t.Fatalf("error does not name what is missing: %v", err)
+	}
+	attempt := pathAttempt("wlr virtual pointer", "wlr_virtual_pointer", sharedVpointer, func(*vpointerBackend) error { return nil })
+	var skip unavailable
+	if err := attempt.run(); err == nil || !errors.As(err, &skip) {
+		t.Fatalf("a missing logical layout is not an unavailable path: %v", err)
+	}
+	if motions := compositor.absoluteMotions(); len(motions) != 0 {
+		t.Fatalf("an unavailable path still sent an absolute motion: %+v", motions)
+	}
+}
+
+// An output whose xdg_output never reports a rectangle leaves the layout incomplete. The next call sends no
+// motion_absolute at all: the pointer is not guessed into a space the compositor did not describe.
+func TestVirtualPointerDoesNotSendAnAbsoluteMotionWithoutACompleteLayout(t *testing.T) {
+	compositor := newFakeCompositor(t, 800, 600, true)
+	compositor.pointAt(t)
+	pointer, err := sharedVpointer()
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	// The compositor stops placing the output, as one in the middle of a reconfiguration would.
+	compositor.setPanels(fakePanel{x: 0, y: 0, width: 800, height: 600, modeW: 800, modeH: 600, scale: 1, silent: true})
+	err = pointer.Click(100, 100, "left", 1)
+	var typed *toolError
+	if !errors.As(err, &typed) || typed.code != codeStateUnavailable {
+		t.Fatalf("error = %v, want a STATE_UNAVAILABLE refusal", err)
+	}
+	if typed.delivery != deliveryNotDelivered {
+		t.Fatalf("delivery = %q, want not_delivered: nothing was sent", typed.delivery)
+	}
+	// Nothing was sent, so the path could not start the call: runInput may try the portal instead.
+	var skip unavailable
+	if !errors.As(err, &skip) {
+		t.Fatalf("error = %v, want the path to be unavailable so another path gets its turn", err)
+	}
+	if motions := compositor.absoluteMotions(); len(motions) != 0 {
+		t.Fatalf("an incomplete layout still sent an absolute motion: %+v", motions)
+	}
+}
+
+// logical_position is in the global space, so a monitor left of the primary one has a negative x. The extent is the
+// layout's bounding box and a point is relative to its top-left corner; the compositor adds the origin back
+// (wlr_cursor_absolute_to_layout_coords multiplies by the box and offsets by box.x), so a screenshot coordinate needs
+// no translation by the caller — and the extent must not be sent as the bare union of sizes without that origin.
+func TestVirtualPointerPlacesThePointerInANonZeroOriginLayout(t *testing.T) {
+	compositor := newFakeCompositorWith(t, []fakePanel{
+		{x: -1920, y: 0, width: 1920, height: 1080, modeW: 1920, modeH: 1080, scale: 1},
+		{x: 0, y: 0, width: 1920, height: 1080, modeW: 1920, modeH: 1080, scale: 1},
+	})
+	compositor.pointAt(t)
+	pointer, err := sharedVpointer()
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	if pointer.width != 3840 || pointer.height != 1080 {
+		t.Fatalf("screen %dx%d, want the 3840x1080 bounding box", pointer.width, pointer.height)
+	}
+	if err := pointer.Click(10, 20, "left", 1); err != nil {
+		t.Fatalf("Click: %v", err)
+	}
+	events := compositor.pointerEvents(6, 3*time.Second)
+	if got := events[0].uints(); events[0].opcode != vlrMotionAbsolute || len(got) < 5 || got[1] != 10 || got[2] != 20 || got[3] != 3840 || got[4] != 1080 {
+		t.Fatalf("motion_absolute arguments %v, want the point and the 3840x1080 bounding box as the extent", got)
+	}
+}
+
+// Monitors that do not line up leave a hole inside the bounding box that no screen covers. A point in the hole is
+// refused instead of being sent, because the compositor would clamp it to the nearest edge and the click would land
+// somewhere the caller did not ask for.
+func TestVirtualPointerRefusesAPointInAGapBetweenScreens(t *testing.T) {
+	compositor := newFakeCompositorWith(t, []fakePanel{
+		{x: 0, y: 0, width: 1920, height: 1080, modeW: 1920, modeH: 1080, scale: 1},
+		{x: 3000, y: 0, width: 1920, height: 1080, modeW: 1920, modeH: 1080, scale: 1},
+	})
+	compositor.pointAt(t)
+	pointer, err := sharedVpointer()
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	if pointer.width != 4920 || pointer.height != 1080 {
+		t.Fatalf("screen %dx%d, want the 4920x1080 bounding box", pointer.width, pointer.height)
+	}
+	err = pointer.Click(2500, 100, "left", 1)
+	var typed *toolError
+	if !errors.As(err, &typed) || typed.code != codeInvalidArgs || !strings.Contains(err.Error(), "gap") {
+		t.Fatalf("error = %v, want an INVALID_ARGS refusal about the gap", err)
+	}
+	if motions := compositor.absoluteMotions(); len(motions) != 0 {
+		t.Fatalf("a point in a gap still sent an absolute motion: %+v", motions)
+	}
+	if err := pointer.Click(3100, 100, "left", 1); err != nil {
+		t.Fatalf("a point on the right screen: %v", err)
+	}
+	events := compositor.pointerEvents(6, 3*time.Second)
+	if len(events) != 6 {
+		t.Fatalf("got %d pointer events, want six from the valid click only", len(events))
+	}
+	if got := events[0].uints(); events[0].opcode != vlrMotionAbsolute || len(got) < 5 || got[1] != 3100 || got[2] != 100 || got[3] != 4920 || got[4] != 1080 {
+		t.Fatalf("motion_absolute arguments %v, want the point and the 4920x1080 bounding box", got)
+	}
+}
+
+// The layout is read again for every input call: a monitor rescaled after the backend connected must not keep being
+// aimed at with the extent that was current then.
+func TestVirtualPointerReadsTheLayoutAgainForEveryCall(t *testing.T) {
+	compositor := newFakeCompositor(t, 1920, 1080, true)
+	compositor.pointAt(t)
+	pointer, err := sharedVpointer()
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	if err := pointer.Click(100, 100, "left", 1); err != nil {
+		t.Fatalf("first Click: %v", err)
+	}
+	// The same monitor is rescaled to 1.25: the screenshot, and so the point, is now measured in 1536x864.
+	compositor.setPanels(fakePanel{x: 0, y: 0, width: 1536, height: 864, modeW: 1920, modeH: 1080, scale: 2})
+	if err := pointer.Click(100, 100, "left", 1); err != nil {
+		t.Fatalf("second Click: %v", err)
+	}
+	events := compositor.pointerEvents(12, 3*time.Second)
+	if len(events) != 12 {
+		t.Fatalf("%d events, want two clicks of six", len(events))
+	}
+	first, second := events[0].uints(), events[6].uints()
+	if len(first) < 5 || first[3] != 1920 || first[4] != 1080 {
+		t.Fatalf("first extent %v, want 1920x1080", first[3:])
+	}
+	if len(second) < 5 || second[3] != 1536 || second[4] != 864 {
+		t.Fatalf("second extent %v, want the rescaled 1536x864", second[3:])
 	}
 }
 

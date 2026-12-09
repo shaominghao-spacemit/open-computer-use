@@ -141,27 +141,29 @@ func ioReadFull(conn net.Conn, buf []byte) (int, error) {
 	return total, nil
 }
 
-func TestWaylandKeyRefusesUnconfirmedFocusWithoutForeignToplevel(t *testing.T) {
+func TestWaylandKeyRefusesEvenWhenToolkitReportsActive(t *testing.T) {
 	t.Cleanup(sessionKindForTest("wayland"))
-	compositor := newFakeCompositor(t, 800, 600, false)
-	compositor.pointAt(t)
-	resetToplevel()
-	t.Cleanup(resetToplevel)
-	t.Setenv("DISPLAY", "")
-
 	bus := startFakeBus(t, "")
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", bus.address)
 	peer := newFakeApp(t, bus, "gtk")
 	peer.add(t, &fakeNode{path: "/f/window", name: "Editor", grabFocus: true,
-		states: states(stateShowing, stateVisible)})
+		states: states(stateActive, stateShowing, stateVisible)})
 	window := bus.client(t).node(peer.name, "/f/window")
-	// Use the isolated bus for accessibility and bypass the GNOME overview helper.
-	_, err := performKey(appInfo{name: "gnome-shell"}, window, "Return")
-	if err == nil || !strings.Contains(err.Error(), "did not become the active window") {
-		t.Fatalf("expected refusal at the focus gate, got %v", err)
+	backend, args, stdin := fakeWtype(t, 0, "")
+	wtypeProbe.Lock()
+	asked, path, probeErr := wtypeProbe.asked, wtypeProbe.path, wtypeProbe.err
+	wtypeProbe.asked, wtypeProbe.path, wtypeProbe.err = true, backend.path, nil
+	wtypeProbe.Unlock()
+	t.Cleanup(func() {
+		wtypeProbe.Lock()
+		wtypeProbe.asked, wtypeProbe.path, wtypeProbe.err = asked, path, probeErr
+		wtypeProbe.Unlock()
+	})
+	_, err := performKey(appInfo{name: "Editor"}, window, "Return")
+	if err == nil || !strings.Contains(err.Error(), "keyboard receiver cannot be verified") {
+		t.Fatalf("unverified key delivery: %v", err)
 	}
-	if !peer.called("Component.GrabFocus") {
-		t.Fatal("test did not exercise an accepted focus request")
+	if peer.called("Component.GrabFocus") || len(args()) != 0 || stdin() != "" {
+		t.Fatal("unverified Wayland input reached an input backend")
 	}
 }
 

@@ -58,7 +58,7 @@ func runDoctor(stdout io.Writer) error {
 			report(false, "wlr virtual pointer", vpointerDetail)
 		}
 		if toplevel, err := sharedToplevel(); err != nil {
-			report(true, "window activation", err.Error()+"; keys go to whatever the compositor already focused")
+			report(true, "window activation", err.Error()+"; activation state alone is not evidence that a Wayland window receives keyboard input")
 		} else {
 			described := make([]string, 0, len(toplevel.handles))
 			for _, handle := range toplevel.handles {
@@ -75,7 +75,7 @@ func runDoctor(stdout io.Writer) error {
 			if len(described) > 0 {
 				detail = strings.Join(described, ", ")
 			}
-			report(true, "window activation", "zwlr_foreign_toplevel_manager_v1: "+detail)
+			report(true, "window activation", "zwlr_foreign_toplevel_manager_v1: "+detail+"; activation does not authorize global key input")
 		}
 		switch {
 		case wtypeAvailable:

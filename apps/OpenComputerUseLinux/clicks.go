@@ -129,7 +129,7 @@ func performClick(app appInfo, window *accessible, bounds *frame, request linuxR
 // times, each press selecting the row and none bringing the button up. Nothing is pressed or scrolled,
 // and a pointer that can't get there leaves the press as it was.
 func leaveOver(bounds *frame, element *accessible) {
-	if bounds == nil {
+	if bounds == nil || isWaylandSession() {
 		return
 	}
 	element.origin = bounds
@@ -144,6 +144,9 @@ func pointerClick(app appInfo, window *accessible, bounds *frame, request linuxR
 	record := request.Element
 	if element != nil && record.ControlType == "spin button" {
 		return clickSpinButton(app, window, element, button, count)
+	}
+	if isWaylandSession() {
+		return delivered{}, refusal(codeStateUnavailable, "the compositor cannot verify the surface under the pointer; AT-SPI semantic actions remain available, but no physical pointer fallback was sent")
 	}
 	if element != nil {
 		live, err := elementOnScreen(element, bounds)

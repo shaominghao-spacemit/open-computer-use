@@ -164,6 +164,9 @@ func resolveAction(client *atspiClient, request linuxRequest) (actionTarget, err
 }
 
 func performDrag(app appInfo, window *accessible, bounds *frame, request linuxRequest) (delivered, error) {
+	if isWaylandSession() {
+		return delivered{}, refusal(codeStateUnavailable, "the compositor cannot verify the surface under the pointer; no physical pointer drag was sent")
+	}
 	fromX, fromY, err := screenPoint(bounds, nil, request.FromX, request.FromY)
 	if err != nil {
 		return delivered{}, err
@@ -254,6 +257,9 @@ func wheel(target inputTarget, x, y int, direction string, clicks int) (delivere
 }
 
 func performScroll(app appInfo, window *accessible, bounds *frame, request linuxRequest, element *accessible) (delivered, error) {
+	if isWaylandSession() {
+		return delivered{}, refusal(codeStateUnavailable, "the Wayland scroll receiver cannot be verified; no wheel or keyboard input was sent")
+	}
 	pages := request.Pages
 	if pages <= 0 {
 		pages = 1

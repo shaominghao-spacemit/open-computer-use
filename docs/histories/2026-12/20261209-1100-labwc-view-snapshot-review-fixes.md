@@ -29,4 +29,7 @@
 
 - Report unavailable screenshots separately from explicit opt-out. Coordinate clicks and drags require a screenshot and recheck its window identity and bounds before dispatch.
 - Map AT-SPI positions from the labwc client area.
-- Require confirmed activation before sending Wayland keyboard input. Regression tests use isolated D-Bus and Wayland fixtures, including an accepted focus request that leaves the window inactive.
+- Reject global keyboard input on Wayland until the runtime can verify the actual recipient at dispatch time. An app can remain activated while a layer-shell surface owns the keyboard; an asynchronous focus snapshot is not authorization.
+- Refuse physical Wayland pointer fallbacks because the runtime cannot verify the surface below the pointer; retain AT-SPI semantic element actions.
+- Read per-output `zxdg_output_v1` logical positions and sizes for absolute pointer extents, including fractional scale and rotation; refuse missing layouts and gaps.
+- Correct IPC documentation to state idle coalescing with synchronous event-loop file I/O.
