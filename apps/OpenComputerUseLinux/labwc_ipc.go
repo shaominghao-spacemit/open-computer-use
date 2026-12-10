@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,30 +53,60 @@ func readLabwcViews() (*labwcViewsDocument, error) {
 	if runtimeDir == "" {
 		return nil, os.ErrNotExist
 	}
-	paths, err := filepath.Glob(filepath.Join(runtimeDir, "labwc", "views-*.json"))
-	if err != nil || len(paths) == 0 {
-		return nil, os.ErrNotExist
+	socket, err := waylandSocketPath()
+	if err != nil {
+		return nil, err
+	}
+	pid, err := waylandPeerPID(socket)
+	if err != nil {
+		return nil, fmt.Errorf("identify Wayland socket peer: %w", err)
 	}
 
-	waylandDisplay := os.Getenv("WAYLAND_DISPLAY")
-	var live []*labwcViewsDocument
-	for _, path := range paths {
-		doc, err := readLabwcViewsFile(path)
-		if err != nil || doc.Version != 1 || doc.PID <= 0 || !processIsAlive(doc.PID) {
-			continue
-		}
-		if waylandDisplay != "" && doc.WaylandDisplay != waylandDisplay {
-			continue
-		}
-		live = append(live, doc)
+	// The exporter names the file after its own PID. Other live processes, including
+	// those that reused a crashed compositor's PID, cannot supply candidates here.
+	path := filepath.Join(runtimeDir, "labwc", fmt.Sprintf("views-%d.json", pid))
+	doc, err := readLabwcViewsFile(path)
+	if err != nil {
+		return nil, err
 	}
-	if len(live) == 1 {
-		return live[0], nil
+	if doc.Version != 1 || doc.PID != pid || doc.WaylandDisplay == "" {
+		return nil, os.ErrNotExist
 	}
-	if len(live) > 1 {
-		return nil, errors.New("multiple live labwc snapshots match this Wayland session")
+	display := doc.WaylandDisplay
+	if !filepath.IsAbs(display) {
+		display = filepath.Join(runtimeDir, display)
 	}
-	return nil, os.ErrNotExist
+	if filepath.Clean(display) != filepath.Clean(socket) {
+		return nil, os.ErrNotExist
+	}
+	return doc, nil
+}
+
+// Read kernel credentials from the connected socket without issuing any Wayland requests.
+func waylandPeerPID(path string) (int, error) {
+	conn, err := net.DialTimeout("unix", path, connectTimeout)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var cred *syscall.Ucred
+	var credErr error
+	if err := raw.Control(func(fd uintptr) {
+		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil {
+		return 0, err
+	}
+	if credErr != nil {
+		return 0, credErr
+	}
+	if cred.Pid <= 0 {
+		return 0, errors.New("Wayland peer PID is unavailable")
+	}
+	return int(cred.Pid), nil
 }
 
 func readLabwcViewsFile(path string) (*labwcViewsDocument, error) {
@@ -87,14 +119,6 @@ func readLabwcViewsFile(path string) (*labwcViewsDocument, error) {
 		return nil, err
 	}
 	return &doc, nil
-}
-
-func processIsAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // findLabwcView requires a unique match for all supplied identifiers.

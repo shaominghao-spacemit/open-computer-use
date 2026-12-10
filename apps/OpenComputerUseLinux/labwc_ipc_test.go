@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,27 +26,87 @@ func writeLabwcSnapshot(t *testing.T, path string, pid int, display string) {
 	}
 }
 
-func TestReadLabwcViewsSelectsLiveWaylandInstance(t *testing.T) {
+func TestReadLabwcViewsMatchesFullSocketPath(t *testing.T) {
 	runtimeDir := t.TempDir()
+	otherDir := t.TempDir()
 	labwcDir := filepath.Join(runtimeDir, "labwc")
 	if err := os.Mkdir(labwcDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 
-	writeLabwcSnapshot(t, filepath.Join(labwcDir, "views-101.json"), 101, "wayland-0")
-	writeLabwcSnapshot(t, filepath.Join(labwcDir, "views-202.json"), os.Getpid(), "wayland-1")
-	writeLabwcSnapshot(t, filepath.Join(labwcDir, "views-303.json"), 99999999, "wayland-1")
+	socket := filepath.Join(runtimeDir, "wayland-1")
+	otherSocket := filepath.Join(otherDir, "wayland-1")
+	for _, path := range []string{socket, otherSocket} {
+		listener, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { listener.Close() })
+	}
 
 	t.Setenv("LABWC_COMPUTER_USE_VIEWS_PATH", "")
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
-	t.Setenv("WAYLAND_DISPLAY", "wayland-1")
-
-	doc, err := readLabwcViews()
-	if err != nil {
-		t.Fatalf("readLabwcViews failed: %v", err)
+	pid := os.Getpid()
+	path := filepath.Join(labwcDir, fmt.Sprintf("views-%d.json", pid))
+	// Both listeners have the same peer PID. Only path matching distinguishes them.
+	for _, tc := range []struct {
+		name, display, recorded string
+		want                    bool
+	}{
+		{"relative name", "wayland-1", "wayland-1", true},
+		{"absolute path to same socket", socket, "wayland-1", true},
+		{"absolute path in snapshot", "wayland-1", socket, true},
+		{"same basename in different directory", otherSocket, "wayland-1", false},
+		{"missing display in snapshot", socket, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WAYLAND_DISPLAY", tc.display)
+			writeLabwcSnapshot(t, path, pid, tc.recorded)
+			doc, err := readLabwcViews()
+			if !tc.want {
+				if doc != nil || !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("got snapshot %v, error %v; want no matching snapshot", doc, err)
+				}
+				return
+			}
+			if err != nil || doc == nil || doc.PID != pid || doc.WaylandDisplay != tc.recorded {
+				t.Fatalf("got snapshot %v, error %v; want matching peer and display", doc, err)
+			}
+		})
 	}
-	if doc.PID != os.Getpid() || doc.WaylandDisplay != "wayland-1" {
-		t.Fatalf("selected wrong compositor snapshot: pid=%d display=%q", doc.PID, doc.WaylandDisplay)
+}
+
+func TestReadLabwcViewsRequiresSocketPeerPID(t *testing.T) {
+	runtimeDir := t.TempDir()
+	labwcDir := filepath.Join(runtimeDir, "labwc")
+	if err := os.Mkdir(labwcDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const display = "wayland-1"
+	listener, err := net.Listen("unix", filepath.Join(runtimeDir, display))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	t.Setenv("LABWC_COMPUTER_USE_VIEWS_PATH", "")
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	t.Setenv("WAYLAND_DISPLAY", display)
+
+	peerPID, otherPID := os.Getpid(), os.Getppid()
+	peerPath := filepath.Join(labwcDir, fmt.Sprintf("views-%d.json", peerPID))
+	otherPath := filepath.Join(labwcDir, fmt.Sprintf("views-%d.json", otherPID))
+	// The parent is live but is not the socket peer, as in the stale PID reuse case.
+	writeLabwcSnapshot(t, otherPath, otherPID, display)
+	if doc, err := readLabwcViews(); doc != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accepted non-peer snapshot %v, error %v", doc, err)
+	}
+	writeLabwcSnapshot(t, peerPath, peerPID, display)
+	if doc, err := readLabwcViews(); err != nil || doc == nil || doc.PID != peerPID {
+		t.Fatalf("did not select the peer's snapshot: %v, %v", doc, err)
+	}
+	writeLabwcSnapshot(t, peerPath, otherPID, display)
+	if doc, err := readLabwcViews(); doc != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accepted mismatched PID inside peer snapshot %v, error %v", doc, err)
 	}
 }
 

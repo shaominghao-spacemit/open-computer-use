@@ -33,3 +33,9 @@
 - Refuse physical Wayland pointer fallbacks because the runtime cannot verify the surface below the pointer; retain AT-SPI semantic element actions.
 - Read per-output `zxdg_output_v1` logical positions and sizes for absolute pointer extents, including fractional scale and rotation; refuse missing layouts and gaps.
 - Correct IPC documentation to state idle coalescing with synchronous event-loop file I/O.
+
+## Socket identity follow-up
+
+- Resolve relative display names under `XDG_RUNTIME_DIR` and compare complete socket paths. An absolute path to the same socket matches, but a same-named socket in a different directory does not.
+- Use Linux `SO_PEERCRED` to select the socket peer's `views-<pid>.json`, then check the PID inside the file. A live non-peer PID no longer participates in snapshot selection. The explicit test override is unchanged.
+- Verify both checks against temporary Unix listeners, including a stale snapshot that names a live non-peer process.
