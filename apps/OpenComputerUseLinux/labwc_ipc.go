@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -109,10 +110,33 @@ func waylandPeerPID(path string) (int, error) {
 	return int(cred.Pid), nil
 }
 
+// A geometry snapshot is optional; bound memory and JSON parsing even if a file grows after Stat.
+const maxLabwcSnapshotBytes = 4 * 1024 * 1024
+
 func readLabwcViewsFile(path string) (*labwcViewsDocument, error) {
-	data, err := os.ReadFile(path)
+	// A misconfigured path may name a FIFO. Open without waiting for a writer,
+	// then validate the opened object rather than checking the path before open.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("labwc snapshot is not a regular file")
+	}
+	if info.Size() > maxLabwcSnapshotBytes {
+		return nil, errors.New("labwc snapshot exceeds the size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxLabwcSnapshotBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxLabwcSnapshotBytes {
+		return nil, errors.New("labwc snapshot exceeds the size limit")
 	}
 	var doc labwcViewsDocument
 	if err := json.Unmarshal(data, &doc); err != nil {

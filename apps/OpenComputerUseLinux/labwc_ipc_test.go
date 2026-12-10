@@ -7,7 +7,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func writeLabwcSnapshot(t *testing.T, path string, pid int, display string) {
@@ -122,6 +125,56 @@ func TestReadLabwcViewsOverrideRemainsExplicit(t *testing.T) {
 	}
 	if doc.PID != 1234 {
 		t.Fatalf("expected explicit override pid 1234, got %d", doc.PID)
+	}
+}
+
+func TestReadLabwcViewsRejectsFIFOWithoutWaitingForWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "views.json")
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LABWC_COMPUTER_USE_VIEWS_PATH", path)
+
+	type result struct {
+		doc *labwcViewsDocument
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		doc, err := readLabwcViews()
+		done <- result{doc, err}
+	}()
+	select {
+	case got := <-done:
+		if got.doc != nil || got.err == nil || !strings.Contains(got.err.Error(), "not a regular file") {
+			t.Fatalf("FIFO produced snapshot %v, error %v", got.doc, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		// Unblock a regressed reader before failing the test.
+		if writer, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			writer.Close()
+		}
+		t.Fatal("snapshot read waited for a FIFO writer")
+	}
+}
+
+func TestReadLabwcViewsFileSizeLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "views.json")
+	const snapshot = `{"version":1,"views":[]}`
+	for _, size := range []int{maxLabwcSnapshotBytes, maxLabwcSnapshotBytes + 1} {
+		// Pad valid JSON so a parser error cannot masquerade as a size refusal.
+		data := snapshot + strings.Repeat(" ", size-len(snapshot))
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		doc, err := readLabwcViewsFile(path)
+		if size == maxLabwcSnapshotBytes {
+			if err != nil || doc == nil || doc.Version != 1 {
+				t.Fatalf("snapshot at limit: got %v, error %v", doc, err)
+			}
+		} else if doc != nil || err == nil || !strings.Contains(err.Error(), "exceeds the size limit") {
+			t.Fatalf("snapshot above limit: got %v, error %v", doc, err)
+		}
 	}
 }
 

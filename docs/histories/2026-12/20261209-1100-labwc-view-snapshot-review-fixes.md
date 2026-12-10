@@ -39,3 +39,8 @@
 - Resolve relative display names under `XDG_RUNTIME_DIR` and compare complete socket paths. An absolute path to the same socket matches, but a same-named socket in a different directory does not.
 - Use Linux `SO_PEERCRED` to select the socket peer's `views-<pid>.json`, then check the PID inside the file. A live non-peer PID no longer participates in snapshot selection. The explicit test override is unchanged.
 - Verify both checks against temporary Unix listeners, including a stale snapshot that names a live non-peer process.
+
+## Bounded snapshot reads
+
+- Open labwc snapshots with `O_NONBLOCK` and check the opened descriptor before reading. Only regular files up to 4 MiB are accepted, including for the explicit override. A bounded read enforces the limit even if the file grows after the metadata check.
+- Invalid snapshot files make labwc geometry unavailable without failing an AT-SPI semantic action. Regression tests cover a FIFO with no writer and valid JSON at and above the size limit.
