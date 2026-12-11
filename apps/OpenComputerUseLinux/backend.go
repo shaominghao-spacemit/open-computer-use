@@ -90,7 +90,7 @@ func runLinuxRequest(request linuxRequest) (response *linuxResponse, err error) 
 		return &linuxResponse{OK: true}, nil
 	}
 	effectAfter(at.app, since, watched)
-	snapshot, err := buildSnapshot(client, linuxRequest{App: request.App, IncludeAX: request.IncludeAX,
+	snapshot, err := buildSnapshot(client, linuxRequest{App: request.App, labwc: request.labwc, IncludeAX: request.IncludeAX,
 		IncludeScreenshot: request.IncludeScreenshot, TextLimit: request.TextLimit,
 		MaxTreeNodes: request.MaxTreeNodes, MaxTreeDepth: request.MaxTreeDepth})
 	if err != nil {

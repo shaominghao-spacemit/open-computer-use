@@ -13,6 +13,8 @@ import (
 
 type labwcObservationToken [16]byte
 
+var errLabwcObservedClickIdentity = refusal(codeStateUnavailable, "click channel did not identify the Wayland compositor; no input sent")
+
 // The launcher receives a length-prefixed PNG and may send one pixel point.
 // The token stays in this process and never goes into stdout or a file.
 func runLabwcTestObservedClick(args []string, stdin io.Reader, stdout io.Writer) error {
@@ -93,7 +95,7 @@ func sendLabwcObservedClick(conn *net.UnixConn, pid int, token labwcObservationT
 		return refusal(codeInvalidArgs, "invalid observation or pixel point; no click sent")
 	}
 	if err := checkLabwcChannelIdentity(conn, pid); err != nil {
-		return refusal(codeStateUnavailable, "click channel did not identify the Wayland compositor; no input sent")
+		return errLabwcObservedClickIdentity
 	}
 	var packet [28]byte
 	copy(packet[:4], "LBC2")

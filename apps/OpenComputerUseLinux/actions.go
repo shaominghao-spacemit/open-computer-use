@@ -106,6 +106,12 @@ func performResolved(at actionTarget, request linuxRequest) (delivered, error) {
 	app, window, bounds, element := at.app, at.window, at.bounds, at.element
 	switch request.Tool {
 	case "click":
+		if request.observation != nil {
+			if err := request.labwc.sendClick(window, request.observation, int(*request.X), int(*request.Y)); err != nil {
+				return delivered{}, err
+			}
+			return unverifiedVia("labwc_observed_click"), nil
+		}
 		return performClick(app, window, bounds, request, element)
 	case "perform_secondary_action":
 		return invokeSecondaryAction(element, request.Action)
@@ -148,7 +154,8 @@ func resolveAction(client *atspiClient, request linuxRequest) (actionTarget, err
 	window = inputWindow(window, element)
 	bounds, fromLabwc := windowScreenFrame(window, app.pid)
 	if request.Element == nil && (request.Tool == "click" || request.Tool == "drag") {
-		if fromLabwc || request.screenshotWindow != window.ref() || !request.WindowBounds.usable() ||
+		if fromLabwc != (request.observation != nil) || request.screenshotWindow != window.ref() ||
+			!request.WindowBounds.usable() ||
 			!bounds.usable() || *bounds != *request.WindowBounds {
 			return actionTarget{}, refusal(codeStale, "the window or its screen bounds no longer match the screenshot. Read the window again before using coordinates")
 		}

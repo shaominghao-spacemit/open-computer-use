@@ -74,7 +74,13 @@ func buildSnapshot(client *atspiClient, request linuxRequest) (*appSnapshot, err
 		}
 	}
 	if request.IncludeScreenshot == nil || *request.IncludeScreenshot {
-		snapshot.ScreenshotPNGBase64, snapshot.ScreenshotUnavailable = windowPicture(windows.idFor(window, app.pid), bounds, fromLabwc)
+		if request.labwc != nil {
+			if err := request.labwc.captureWindow(window, snapshot); err != nil {
+				snapshot.ScreenshotUnavailable = err.Error()
+			}
+		} else {
+			snapshot.ScreenshotPNGBase64, snapshot.ScreenshotUnavailable = windowPicture(windows.idFor(window, app.pid), bounds, fromLabwc)
+		}
 	} else {
 		snapshot.ScreenshotOmitted = true
 	}

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Exercise native OCU tools on a private headless labwc and GTK window."""
+
+import argparse
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+TITLE = "OCU Labwc Smoke"
+
+
+def fixture():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, Gtk
+
+    window = Gtk.Window(title=TITLE)
+    window.set_decorated(False)
+    window.set_resizable(False)
+    window.set_default_size(320, 200)
+    css = Gtk.CssProvider()
+    css.load_from_data(b"window { background-color: #306090; }")
+    window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+    def record_button(_, event, kind):
+        print(f"{kind} {event.button} {int(event.x)} {int(event.y)}", flush=True)
+        return True  # Stop GTK from propagating this event to the window again.
+
+    for signal in ("button-press-event", "button-release-event"):
+        window.connect(signal, record_button, signal)
+    window.show_all()
+    Gtk.main()
+
+
+def spawn(stack, command, env, *, pass_fds=(), **kwargs):
+    proc = subprocess.Popen(command, env=env, pass_fds=pass_fds, **kwargs)
+
+    def stop():
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                pipe.close()
+
+    stack.callback(stop)
+    return proc
+
+
+def fixture_pointer(path):
+    # A headless seat needs an inert pointer device before GTK binds wl_pointer.
+    # Never send motion or button messages on this connection.
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(3)
+    conn.connect(str(path))
+
+    def send(obj, opcode, payload):
+        conn.sendall(struct.pack("=II", obj, (8 + len(payload)) << 16 | opcode) + payload)
+
+    def receive(size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = conn.recv(size - len(data))
+            if not chunk:
+                raise RuntimeError("fixture Wayland socket closed")
+            data.extend(chunk)
+        return data
+
+    try:
+        send(1, 1, struct.pack("=I", 2))  # wl_display.get_registry
+        send(1, 0, struct.pack("=I", 3))  # wl_display.sync
+        manager = b"zwlr_virtual_pointer_manager_v1\0"
+        global_name = None
+        while True:
+            obj, header = struct.unpack("=II", receive(8))
+            body = receive((header >> 16) - 8)
+            if obj == 2 and header & 0xffff == 0:
+                name, size = struct.unpack_from("=II", body)
+                if body[8:8 + size] == manager:
+                    global_name = name
+            if obj == 3:
+                break
+        if global_name is None:
+            raise RuntimeError("headless compositor did not advertise a fixture pointer manager")
+        send(2, 0, struct.pack("=II", global_name, len(manager))
+             + manager.ljust((len(manager) + 3) & ~3, b"\0") + struct.pack("=II", 1, 4))
+        send(4, 0, struct.pack("=II", 0, 5))  # create_virtual_pointer, default seat
+        send(1, 0, struct.pack("=I", 6))
+        while True:
+            obj, header = struct.unpack("=II", receive(8))
+            receive((header >> 16) - 8)
+            if obj == 6:
+                break
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def smoke(args):
+    from PIL import Image
+
+    with contextlib.ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ocu-mcp-", dir="/tmp")))
+        stack.callback(lambda: print(f"Isolated run finished: {root.name}", flush=True))
+        env = {key: value for key, value in os.environ.items() if key in (
+            "PATH", "LD_LIBRARY_PATH", "DBUS_SESSION_BUS_ADDRESS", "LSAN_OPTIONS")}
+        for key, leaf in (("HOME", "home"), ("XDG_RUNTIME_DIR", "runtime"),
+                          ("XDG_CONFIG_HOME", "config"), ("XDG_CONFIG_DIRS", "config-dirs"),
+                          ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")):
+            path = root / leaf
+            path.mkdir(mode=0o700)
+            env[key] = str(path)
+        env.update(LANG="C.UTF-8", WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1",
+                   LABWC_UPDATE_ACTIVATION_ENV="0", XDG_SESSION_TYPE="wayland", GDK_BACKEND="wayland",
+                   OPEN_COMPUTER_USE_ACTION_READ_BACK="0")
+        config = root / "labwc"
+        config.mkdir()
+        (config / "rc.xml").write_text("<labwc_config/>", encoding="utf-8")
+        for name in ("autostart", "shutdown", "environment"):
+            (config / name).touch()
+        capture, cap_labwc = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        click, click_labwc = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        for sock in (capture, cap_labwc, click, click_labwc):
+            stack.enter_context(sock)
+        logs = stack.enter_context(open(root / "labwc.log", "w+"))
+        server = spawn(stack, [args.labwc, "-C", str(config), "--computer-use-capture-fd", str(cap_labwc.fileno()),
+                               "--computer-use-click-fd", str(click_labwc.fileno())], env,
+                       pass_fds=(cap_labwc.fileno(), click_labwc.fileno()), stdout=logs, stderr=logs)
+        cap_labwc.close()
+        click_labwc.close()
+        runtime = Path(env["XDG_RUNTIME_DIR"])
+        exported = runtime / "labwc" / f"views-{server.pid}.json"
+
+        def wait_view(client=None):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if server.poll() is not None or (client and client.poll() is not None):
+                    break
+                if exported.is_file():
+                    doc = json.loads(exported.read_text(encoding="utf-8"))
+                    if client is None or any(v["pid"] == client.pid and v["title"] == TITLE and v["visible"] for v in doc["views"]):
+                        return doc
+                time.sleep(0.02)
+            logs.seek(0)
+            raise RuntimeError(f"isolated compositor or window not ready:\n{logs.read()}")
+
+        env["WAYLAND_DISPLAY"] = wait_view()["wayland_display"]
+        stack.enter_context(fixture_pointer(runtime / env["WAYLAND_DISPLAY"]))
+        client = spawn(stack, [sys.executable, __file__, "--fixture"], env, stdout=subprocess.PIPE)
+        doc = wait_view(client)
+        box = next(v["content"] for v in doc["views"] if v["pid"] == client.pid and v["title"] == TITLE)
+        mcp = spawn(stack, [args.ocu, "mcp", "--labwc-capture-fd", str(capture.fileno()),
+                            "--labwc-click-fd", str(click.fileno())], env,
+                    pass_fds=(capture.fileno(), click.fileno()), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        capture.close()
+        click.close()
+        next_id = 0
+
+        def rpc(method, params=None):
+            nonlocal next_id
+            next_id += 1
+            request = {"jsonrpc": "2.0", "id": next_id, "method": method, "params": params or {}}
+            mcp.stdin.write(json.dumps(request).encode() + b"\n")
+            mcp.stdin.flush()
+            if not select.select([mcp.stdout], [], [], 6)[0]:
+                raise RuntimeError(f"timed out waiting for {method}")
+            line = mcp.stdout.readline()
+            if not line:
+                raise RuntimeError(f"MCP exited before replying to {method}")
+            response = json.loads(line)
+            assert response["id"] == next_id, response
+            return response["result"]
+
+        def call(name, **params):
+            return rpc("tools/call", {"name": name, "arguments": {"app": str(client.pid), **params}})
+
+        def observe():
+            deadline = time.monotonic() + 5
+            while True:
+                result = call("get_app_state", include_ax=False)
+                if not result["isError"]:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(result["content"])
+                time.sleep(0.04)
+            text = result["content"][0]["text"]
+            ids = re.findall(r"observation_id=([0-9a-f]{32})(?![0-9a-f])", text)
+            assert len(ids) == 1 and TITLE in text, text
+            png = next(item["data"] for item in result["content"] if item["type"] == "image")
+            with Image.open(io.BytesIO(base64.b64decode(png)), formats=["PNG"]) as image:
+                assert image.size == (box["width"], box["height"]), image.size
+                assert image.convert("RGB").getpixel((37, 53)) == (48, 96, 144), "wrong root or pixel mapping"
+            return ids[0]
+
+        listed = rpc("tools/list")["tools"]
+        assert "observation_id" in next(tool for tool in listed if tool["name"] == "click")["inputSchema"]["properties"]
+        first = observe()
+        assert call("click", x=37, y=53)["isError"], "missing ID dispatched"
+        second = observe()
+        assert first != second, "observation ID reused"
+        assert call("click", x=37, y=53, observation_id=first)["isError"], "superseded ID dispatched"
+        assert call("click", x=37, y=53, observation_id=second, click_count=1.5)["isError"], "non-single click dispatched"
+        result = call("click", x=37, y=53, observation_id=second)
+        assert not result["isError"] and "queued" in result["content"][0]["text"], result
+        assert call("click", x=37, y=53, observation_id=second)["isError"], "replay dispatched"
+        expired = observe()
+        time.sleep(2.1)
+        assert call("click", x=37, y=53, observation_id=expired)["isError"], "expired ID dispatched"
+        line = call("get_app_state", include_screenshot=False, max_tree_nodes=10)
+        assert not line["isError"] and all(item["type"] != "image" for item in line["content"]), line
+        if not select.select([client.stdout], [], [], 3)[0]:
+            raise RuntimeError("GTK received no buttons")
+        events = os.read(client.stdout.fileno(), 4096).decode().splitlines()
+        assert events == ["button-press-event 1 37 53", "button-release-event 1 37 53"], events
+        print("PASS: MCP PNG and one GTK press/release matched; no extra button events", flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--fixture"]:
+        fixture()
+    else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--labwc", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
+        parser.add_argument("--ocu", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
+        parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
+        args = parser.parse_args()
+        if not args.private_bus:
+            clean = {k: v for k, v in os.environ.items() if k in ("PATH", "LD_LIBRARY_PATH", "LSAN_OPTIONS")}
+            os.execvpe("dbus-run-session", ["dbus-run-session", "--", sys.executable,
+                                          __file__, *sys.argv[1:], "--private-bus"], clean)
+        smoke(args)

@@ -12,6 +12,8 @@ import (
 	"syscall"
 )
 
+var errLabwcPixelsUnavailable = errors.New("labwc target window pixels unavailable")
+
 const (
 	labwcCaptureMaxPixels = 2 * 1024 * 1024
 	// Linux fcntl constants not exposed by Go's syscall package.
@@ -121,7 +123,7 @@ func readLabwcRootReply(conn *net.UnixConn, box labwcBox, token *labwcObservatio
 	status := binary.LittleEndian.Uint32(reply[4:8])
 	w, h := binary.LittleEndian.Uint32(reply[8:12]), binary.LittleEndian.Uint32(reply[12:16])
 	if status == 1 && w == 0 && h == 0 && len(fds) == 0 && received == (labwcObservationToken{}) {
-		return nil, errors.New("labwc target window pixels unavailable")
+		return nil, errLabwcPixelsUnavailable
 	}
 	if status != 0 || w != uint32(box.Width) || h != uint32(box.Height) || len(fds) != 1 ||
 		(token != nil && received == (labwcObservationToken{})) {

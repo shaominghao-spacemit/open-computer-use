@@ -92,6 +92,7 @@ type appSnapshot struct {
 	ScreenshotOmitted     bool   `json:"-"`
 	ScreenshotUnavailable string `json:"screenshotUnavailable,omitempty"`
 	window                atspiRef
+	observationID         string
 	App                   appDescriptor   `json:"app"`
 	WindowTitle           string          `json:"windowTitle,omitempty"`
 	WindowBounds          *frame          `json:"windowBounds,omitempty"`
@@ -120,6 +121,9 @@ func (s *appSnapshot) renderedText() string {
 		fmt.Sprintf("Window: %q, App: %s.", title, s.App.Name),
 	}
 	lines = append(lines, s.TreeLines...)
+	if s.observationID != "" && s.ScreenshotPNGBase64 != "" {
+		lines = append(lines, "For one coordinate click, pass observation_id="+s.observationID+" (valid for at most two seconds).")
+	}
 	if s.ScreenshotOmitted {
 		lines = append(lines, "Screenshot omitted by include_screenshot=false")
 	} else if s.ScreenshotPNGBase64 == "" {
@@ -193,6 +197,8 @@ type linuxRequest struct {
 	SkipReadBack bool           `json:"skip_read_back,omitempty"`
 
 	screenshotWindow atspiRef
+	labwc            *labwcToolSession
+	observation      *labwcToolObservation
 }
 
 type textLimit struct {
@@ -215,6 +221,7 @@ type linuxResponse struct {
 }
 
 type service struct {
+	labwc     *labwcToolSession
 	snapshots map[string]*appSnapshot
 	run       func(linuxRequest) (*linuxResponse, error) // runLinuxRequest; a test answers in its place
 }
@@ -267,12 +274,31 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 		if err != nil {
 			return textResult(err.Error(), true)
 		}
-		return s.click(
-			requiredString(args, "app"),
-			optionalElementIndex(args),
-			optionalFloat(args, "x"),
-			optionalFloat(args, "y"),
-			intValue(optionalFloat(args, "click_count"), 1),
+		observationID := optionalString(args, "observation_id")
+		element := optionalElementIndex(args)
+		count := optionalFloat(args, "click_count")
+		if _, provided := args["observation_id"]; provided && observationID == "" {
+			return textResult("observation_id must be a nonempty string", true)
+		}
+		if s.labwc != nil && element == "" {
+			if _, provided := args["click_count"]; provided && (count == nil || *count != 1) {
+				return textResult("Controlled labwc coordinate input requires click_count=1.", true)
+			}
+			if value, provided := args["mouse_button"]; provided {
+				if button, ok := value.(string); !ok || button != "left" {
+					return textResult("Controlled labwc coordinate input requires mouse_button=left.", true)
+				}
+			}
+			if value, provided := args["click_method"]; provided {
+				if method, ok := value.(string); !ok || method != "auto" {
+					return textResult("Controlled labwc coordinate input requires click_method=auto.", true)
+				}
+			}
+		}
+		return s.clickWithObservation(observationID,
+			requiredString(args, "app"), element,
+			optionalFloat(args, "x"), optionalFloat(args, "y"),
+			intValue(count, 1),
 			defaultString(optionalString(args, "mouse_button"), "left"),
 			clickMethod,
 		)
@@ -360,6 +386,10 @@ func (s *service) getAppState(app string, textLimit *textLimit, maxTreeNodes, ma
 }
 
 func (s *service) click(app, elementIndex string, x, y *float64, clickCount int, mouseButton, clickMethod string) toolCallResult {
+	return s.clickWithObservation("", app, elementIndex, x, y, clickCount, mouseButton, clickMethod)
+}
+
+func (s *service) clickWithObservation(observationID, app, elementIndex string, x, y *float64, clickCount int, mouseButton, clickMethod string) toolCallResult {
 	if app == "" {
 		return textResult("Missing required argument: app", true)
 	}
@@ -387,7 +417,22 @@ func (s *service) click(app, elementIndex string, x, y *float64, clickCount int,
 			return textResult(reason, true)
 		}
 	}
+	var observation *labwcToolObservation
+	if observationID != "" && (s.labwc == nil || elementIndex != "") {
+		return textResult("An observation ID is only accepted for controlled labwc coordinate clicks.", true)
+	}
+	if s.labwc != nil && elementIndex == "" {
+		if (clickMethod != "" && clickMethod != "auto") || (mouseButton != "" && mouseButton != "left") || clickCount != 1 {
+			return textResult("Controlled labwc coordinate input supports only a single left click with click_method=auto.", true)
+		}
+		var err error
+		observation, err = s.labwc.take(snapshot, observationID, *x, *y)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+	}
 	request := linuxRequest{
+		observation: observation,
 		Tool:        "click",
 		App:         app,
 		X:           x,
@@ -535,6 +580,10 @@ func (s *service) setValue(app, elementIndex, value string) toolCallResult {
 }
 
 func (s *service) actionResult(app string, request linuxRequest) toolCallResult {
+	if s.labwc != nil {
+		s.labwc.active = nil
+		request.labwc = s.labwc
+	}
 	if !actionReadBackEnabled() {
 		request.SkipReadBack = true
 		response, err := s.run(request)
@@ -549,6 +598,9 @@ func (s *service) actionResult(app string, request linuxRequest) toolCallResult 
 		if snapshot := s.currentSnapshot(app); snapshot != nil {
 			snapshot.ScreenshotPNGBase64 = ""
 			snapshot.ScreenshotUnavailable = "the screen may have changed after the last action; call get_app_state again"
+		}
+		if request.observation != nil {
+			return textResult("Targeted click queued; application effect unverified.", false)
 		}
 		return textResult("ok", false)
 	}
@@ -574,6 +626,10 @@ func (s *service) currentSnapshot(app string) *appSnapshot {
 }
 
 func (s *service) refreshSnapshot(app string, request linuxRequest) (*appSnapshot, toolCallResult) {
+	if s.labwc != nil {
+		s.labwc.active = nil
+		request.labwc = s.labwc
+	}
 	response, err := s.run(request)
 	if err != nil {
 		return nil, textResult(err.Error(), true)
@@ -1457,7 +1513,10 @@ func runCLI(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, version)
 		return nil
 	case "mcp":
-		return runMCP(os.Stdin, stdout)
+		if len(args) == 1 {
+			return runMCP(os.Stdin, stdout)
+		}
+		return runControlledLabwcMCP(args[1:], os.Stdin, stdout)
 	case "labwc-test-click":
 		return runLabwcTestClick(args[1:], stdout)
 	case "labwc-test-capture":
@@ -1779,7 +1838,10 @@ func readJSONSource(inline, file string) (string, error) {
 }
 
 func runMCP(stdin io.Reader, stdout io.Writer) error {
-	svc := newService()
+	return runMCPService(stdin, stdout, newService())
+}
+
+func runMCPService(stdin io.Reader, stdout io.Writer, svc *service) error {
 	return runMCPTransport(stdin, stdout, func(request map[string]any) map[string]any {
 		return handleMCPRequest(request, svc)
 	})
@@ -1809,7 +1871,16 @@ func handleMCPRequest(request map[string]any, svc *service) map[string]any {
 	case "ping":
 		return jsonRPCResult(id, map[string]any{})
 	case "tools/list":
-		return jsonRPCResult(id, map[string]any{"tools": toolDefinitions()})
+		tools := toolDefinitions()
+		if svc.labwc != nil {
+			for _, tool := range tools {
+				if tool.Name == "click" {
+					tool.InputSchema["properties"].(map[string]any)["observation_id"] = stringProperty(
+						"Required for coordinate clicks in this controlled session. Copy it from the specific screenshot used to choose x/y.")
+				}
+			}
+		}
+		return jsonRPCResult(id, map[string]any{"tools": tools})
 	case "tools/call":
 		name, _ := params["name"].(string)
 		arguments, _ := params["arguments"].(map[string]any)
