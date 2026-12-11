@@ -50,3 +50,9 @@
 - Add `labwc-test-click` for isolated fixtures with known content-local coordinates. It accepts only a private inherited Unix socket and verifies the snapshot, layout rectangle, and click channel's compositor PID before sending input. This does not change the public click or drag tools.
 - Do not retry on a lost or invalid click acknowledgement; report unknown delivery. The compositor acknowledgement does not verify application behavior.
 - Linux Go tests, `go vet`, and the protocol race test passed. The labwc headless fixture also passed on the local ASAN/UBSAN build and on K3 RISC-V: the two intended windows each received exactly one press/release pair at the requested point, with no additional button events from rejected requests.
+
+## Window capture diagnostic
+
+- `labwc-test-capture` checks the capture channel's compositor PID against the Wayland socket peer and checks the requested window and client area against the instance snapshot. It validates reply dimensions, descriptor count and the sealed buffer before writing PNG to stdout.
+- The opt-in fixture decoded PNGs in memory and checked every pixel of both overlapping synthetic windows on the local ASAN/UBSAN build and on K3 RISC-V. Stale geometry produced no PNG. Go tests and `go vet` passed, including a race run of the capture and click protocol tests.
+- The diagnostic does not change the public screenshot or input tools. A diagnostic PNG does not authorize a click; a compositor-issued observation token is still needed for screenshot-based input.

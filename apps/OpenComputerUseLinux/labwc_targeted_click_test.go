@@ -31,13 +31,13 @@ func TestLabwcTargetedClickProtocol(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			conn, err := openLabwcClickChannel(fds[0])
+			conn, err := openLabwcPrivateChannel(fds[0])
 			if err != nil {
 				syscall.Close(fds[1])
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			peer, err := openLabwcClickChannel(fds[1])
+			peer, err := openLabwcPrivateChannel(fds[1])
 			if err != nil {
 				t.Fatal(err)
 			}
