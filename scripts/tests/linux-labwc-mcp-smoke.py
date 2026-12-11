@@ -192,17 +192,23 @@ def smoke(args):
         runtime = Path(env["XDG_RUNTIME_DIR"])
         mcp = None
         if args.launcher:
-            pair = root / "releases" / "fixture"
-            pair.mkdir(parents=True)
-            shutil.copy(args.labwc, pair / "labwc")
-            shutil.copy(args.ocu, pair / "open-computer-use")
-            (root / "current").symlink_to("releases/fixture")
-            command = [sys.executable, args.launcher, "--root", str(root), "--config-dir", str(config)]
-            rejected = subprocess.run(command + ["--expect-release", "other"], env=env,
+            if args.release_root:
+                release_root = Path(args.release_root)
+                release = args.expect_release
+            else:
+                release_root, release = root, "fixture"
+                pair = release_root / "releases" / release
+                pair.mkdir(parents=True)
+                shutil.copy(args.labwc, pair / "labwc")
+                shutil.copy(args.ocu, pair / "open-computer-use")
+                (release_root / "current").symlink_to(f"releases/{release}")
+            command = [sys.executable, args.launcher, "--root", str(release_root), "--config-dir", str(config)]
+            wrong_release = "other" if release != "other" else "fixture"
+            rejected = subprocess.run(command + ["--expect-release", wrong_release], env=env,
                                       capture_output=True, timeout=5)
             assert rejected.returncode == 1 and not rejected.stdout and b"nothing started" in rejected.stderr
             assert not list(runtime.iterdir()), "mismatched release started a compositor"
-            command += ["--expect-release", "fixture"]
+            command += ["--expect-release", release]
             if args.keyboard:
                 command.append("--keyboard")
             server = mcp = spawn(stack, command, env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -308,6 +314,12 @@ def smoke(args):
             assert abs(updated[0]["scale"] - scale) < 0.001 and updated[0]["transform"] == transform, updated
 
         listed = rpc("tools/list")["tools"]
+        if args.launcher:
+            pair = (release_root / "releases" / release).resolve(strict=True)
+            children = Path(f"/proc/{mcp.pid}/task/{mcp.pid}/children").read_text().split()
+            executables = {Path(os.readlink(f"/proc/{pid}/exe")) for pid in children}
+            assert len(children) == 2 and executables == {pair / "labwc", pair / "open-computer-use"}, executables
+            print(f"PASS: both processes execute from selected release {release}", flush=True)
         assert "observation_id" in next(tool for tool in listed if tool["name"] == "click")["inputSchema"]["properties"]
         first = observe()
         assert call("click", x=37, y=53)["isError"], "missing ID dispatched"
@@ -441,8 +453,11 @@ if __name__ == "__main__":
         fixture(editable=sys.argv[1] == "--text-fixture")
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--labwc", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
-        parser.add_argument("--ocu", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
+        parser.add_argument("--labwc", type=lambda arg: str(Path(arg).resolve(strict=True)))
+        parser.add_argument("--ocu", type=lambda arg: str(Path(arg).resolve(strict=True)))
+        parser.add_argument("--release-root", type=lambda arg: str(Path(arg).absolute()),
+                            help="use the selected pair in this existing deployment tree without changing it")
+        parser.add_argument("--expect-release", help="required name of the selected deployment release")
         parser.add_argument("--wlr-randr", type=lambda arg: str(Path(arg).resolve(strict=True)),
                             help="also verify a 1.25x, 90-degree headless output")
         parser.add_argument("--drag", action="store_true", help="also verify observation-bound drag delivery")
@@ -454,6 +469,11 @@ if __name__ == "__main__":
                             help="use the built synthetic Qt Widgets client instead of GTK")
         parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
+        if args.release_root:
+            if not args.launcher or not args.expect_release or args.labwc or args.ocu:
+                parser.error("--release-root needs --launcher and --expect-release instead of --labwc and --ocu")
+        elif args.expect_release or not (args.labwc and args.ocu):
+            parser.error("supply --labwc and --ocu, or use --release-root with --expect-release")
         if not args.private_bus:
             clean = {k: v for k, v in os.environ.items() if k in ("PATH", "LD_LIBRARY_PATH", "LSAN_OPTIONS")}
             os.execvpe("dbus-run-session", ["dbus-run-session", "--", sys.executable,

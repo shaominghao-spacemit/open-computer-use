@@ -104,3 +104,8 @@
 
 - The synthetic Qt 6 client initially failed capture even at 1×: its Wayland trace showed a destination-only viewport with a full SHM buffer. Labwc now verifies and samples that mapping into logical content pixels, while source crops and other unsupported surfaces remain refused.
 - The Qt 6 smoke passed on host ASAN/UBSAN and K3 RISC-V using the controlled launcher: image and pointer mapping at 1.25×/90°, stale observation refusal, drag and release, targeted keys, one Unicode edit verified via AT-SPI, and orderly MCP EOF. GTK passed again on the sanitizer build. The K3 Qt development headers were only extracted into a private test tree; no desktop packages or session files were installed.
+
+## Direct deployment-tree acceptance
+
+- The smoke can now use the existing release selector without copying the binaries. It checks that a mismatched release starts no compositor and verifies both direct child executable paths under `/proc` after MCP readiness.
+- Host ASAN/UBSAN and K3 RISC-V rehearsals switched to the candidate, passed the full Qt smoke at 1.25×/90°, rolled back, then passed the baseline GTK smoke. Both launches used the expected binary directory and cleaned up after MCP EOF. On K3 the baseline and candidate were different builds, and the system compositor and backup digests were unchanged. This was not a real SDDM/LXQt session switch.

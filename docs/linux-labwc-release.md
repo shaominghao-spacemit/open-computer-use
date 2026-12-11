@@ -27,15 +27,17 @@ cannot overwrite a newer choice. Supply hashes from the reviewed build record.
 python3 scripts/linux-labwc-select-release.py --root "$RELEASE_ROOT" \
     --expect "$BASELINE" --release "$CANDIDATE" \
     --labwc-sha256 "$CANDIDATE_LABWC_SHA" --ocu-sha256 "$CANDIDATE_OCU_SHA"
-pair=$(realpath -e -- "$RELEASE_ROOT/current")
-test "$pair" = "$(realpath -e -- "$RELEASE_ROOT/releases/$CANDIDATE")"
 python3 scripts/tests/linux-labwc-mcp-smoke.py \
-    --labwc "$pair/labwc" --ocu "$pair/open-computer-use" --drag --keyboard --text \
-    --launcher scripts/linux-labwc-session.py
+    --launcher scripts/linux-labwc-session.py \
+    --release-root "$RELEASE_ROOT" --expect-release "$CANDIDATE" \
+    --drag --keyboard --text
 ```
 
-Resolve `current` **once** and use that directory for both binaries: two
-independent lookups could straddle a release switch. The smoke creates a
+The smoke checks the executable path of both launcher children via `/proc`.
+With `--release-root`, it uses the selected pair directly and does not stage
+copies or change the selector. If launching the binaries by hand, resolve
+`current` **once**: two independent lookups could straddle a release switch.
+The smoke creates a
 headless Wayland server, private D-Bus session, and synthetic GTK windows. It
 requires `dbus-run-session`, PyGObject/GTK 3, and Pillow. `--text` verifies an
 exact Unicode write to a synthetic GTK entry with an AT-SPI read-back and no
@@ -89,7 +91,8 @@ python3 scripts/linux-labwc-select-release.py --root "$RELEASE_ROOT" \
     --labwc-sha256 "$BASELINE_LABWC_SHA" --ocu-sha256 "$BASELINE_OCU_SHA"
 ```
 
-Resolve `current` again and run the prior pair's smoke before using it. A
-switch does not change a running process. If the selector reports an error,
-read `current` before retrying: a filesystem error after the atomic rename
-can occur after the selector has changed.
+Retest the prior pair using `--release-root "$RELEASE_ROOT" --expect-release
+"$BASELINE"` and only the smoke flags that pair supports. A switch does not
+change a running process. If the selector reports an error, read `current`
+before retrying: a filesystem error after the atomic rename can occur after
+the selector has changed.
