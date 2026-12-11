@@ -31,12 +31,15 @@ def fixture():
     window.set_resizable(False)
     window.set_default_size(320, 200)
     css = Gtk.CssProvider()
-    css.load_from_data(b"window { background-color: #306090; }")
+    css.load_from_data(b"window { background-image: linear-gradient(to bottom right, "
+                       b"#306090 0%, #306090 40%, #a04020 60%, #a04020 100%); }")
     window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
     def record_button(_, event, kind):
-        print(f"{kind} {event.button} {int(event.x)} {int(event.y)}", flush=True)
-        return True  # Stop GTK from propagating this event to the window again.
+        # GTK emits an additional 2BUTTON_PRESS signal for a quick second click.
+        if event.type in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+            print(f"{kind} {event.button} {int(event.x)} {int(event.y)}", flush=True)
+        return True
 
     for signal in ("button-press-event", "button-release-event"):
         window.connect(signal, record_button, signal)
@@ -206,8 +209,24 @@ def smoke(args):
             png = next(item["data"] for item in result["content"] if item["type"] == "image")
             with Image.open(io.BytesIO(base64.b64decode(png)), formats=["PNG"]) as image:
                 assert image.size == (box["width"], box["height"]), image.size
-                assert image.convert("RGB").getpixel((37, 53)) == (48, 96, 144), "wrong root or pixel mapping"
+                with image.convert("RGB") as rgb:
+                    assert rgb.getpixel((37, 53)) == (48, 96, 144), "wrong upper-left root pixel"
+                    assert rgb.getpixel((263, 131)) == (160, 64, 32), "wrong lower-right root pixel"
             return ids[0]
+
+        def configure_output(scale, transform):
+            def query():
+                return json.loads(subprocess.check_output([args.wlr_randr, "--json"], env=env, timeout=5))
+
+            outputs = query()
+            if len(outputs) != 1 or not outputs[0]["name"].startswith("HEADLESS-"):
+                raise RuntimeError("expected exactly one private headless output")
+            name = outputs[0]["name"]
+            subprocess.run([args.wlr_randr, "--output", name, "--scale", str(scale),
+                            "--transform", transform], env=env, check=True, timeout=5)
+            updated = query()
+            assert len(updated) == 1 and updated[0]["name"] == name, updated
+            assert abs(updated[0]["scale"] - scale) < 0.001 and updated[0]["transform"] == transform, updated
 
         listed = rpc("tools/list")["tools"]
         assert "observation_id" in next(tool for tool in listed if tool["name"] == "click")["inputSchema"]["properties"]
@@ -223,13 +242,26 @@ def smoke(args):
         expired = observe()
         time.sleep(2.1)
         assert call("click", x=37, y=53, observation_id=expired)["isError"], "expired ID dispatched"
+        expected = ["button-press-event 1 37 53", "button-release-event 1 37 53"]
+        if args.wlr_randr:
+            start = time.monotonic()
+            before_change = observe()
+            configure_output(1.25, "90")
+            rejected = call("click", x=263, y=131, observation_id=before_change)
+            assert time.monotonic() - start < 2, "layout test exceeded the observation lifetime"
+            assert rejected["isError"], "pre-layout ID dispatched"
+            after_change = observe()
+            result = call("click", x=263, y=131, observation_id=after_change)
+            assert not result["isError"] and "queued" in result["content"][0]["text"], result
+            expected.extend(("button-press-event 1 263 131", "button-release-event 1 263 131"))
+            print("PASS: 1.25x/90-degree output preserved image mapping and rejected the old observation", flush=True)
         line = call("get_app_state", include_screenshot=False, max_tree_nodes=10)
         assert not line["isError"] and all(item["type"] != "image" for item in line["content"]), line
         if not select.select([client.stdout], [], [], 3)[0]:
             raise RuntimeError("GTK received no buttons")
         events = os.read(client.stdout.fileno(), 4096).decode().splitlines()
-        assert events == ["button-press-event 1 37 53", "button-release-event 1 37 53"], events
-        print("PASS: MCP PNG and one GTK press/release matched; no extra button events", flush=True)
+        assert events == expected, events
+        print("PASS: GTK received exactly the expected MCP click events", flush=True)
 
 
 if __name__ == "__main__":
@@ -239,6 +271,8 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--labwc", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
         parser.add_argument("--ocu", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
+        parser.add_argument("--wlr-randr", type=lambda arg: str(Path(arg).resolve(strict=True)),
+                            help="also verify a 1.25x, 90-degree headless output")
         parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
         if not args.private_bus:

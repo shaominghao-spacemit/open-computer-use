@@ -61,10 +61,15 @@
 
 - `labwc-test-observed-click` adopts both private channels, keeps the compositor-issued observation token in the process, and returns a length-prefixed PNG. The launcher may then send one image-relative point. The diagnostic refuses invalid points or a mismatched compositor and never falls back to global input.
 - The headless fixture checks the returned image before sending the point. On local ASAN/UBSAN and K3 RISC-V, each valid click reached its intended synthetic window, and covered points and expired observations added no button events.
-- The public screenshot, click, and drag tools are unchanged by this diagnostic. The prototype still requires an exact 1:1 window-root capture and separate launcher-provided channels.
+- The public screenshot, click, and drag tools are unchanged by this diagnostic. The prototype returns logical window-root pixels over separate launcher-provided channels.
 
 ## Controlled labwc MCP session
 
 - A trusted launcher can explicitly start `mcp --labwc-capture-fd FD --labwc-click-fd FD` with separate inherited sockets. There is no automatic discovery or fallback to an output screenshot or global pointer. Plain `mcp` is unchanged.
 - `get_app_state` identifies a unique native window by the AT-SPI owner's PID and exact title and returns its isolated PNG with an `observation_id` when the observation is still fresh. Coordinate `click` accepts that ID with one integer pixel point and queues one left press/release. The compositor token stays private; fresh observation is required after another snapshot, action, expiry, or an ambiguous delivery. The two-second maximum is an experimental constraint, including transport and caller latency.
 - Run `python3 scripts/tests/linux-labwc-mcp-smoke.py --labwc LABWC --ocu OCU` with a compatible labwc and OCU build, `dbus-run-session`, PyGObject/GTK 3, and Pillow. The script starts a private headless compositor and a new D-Bus session. A synthetic GTK window recorded exactly one press/release at the pixel selected from the PNG, with missing, replaced, reused, and expired IDs rejected. This passed locally and on K3 RISC-V without using the running LXQt session. Drag and keyboard gates remain unchanged.
+
+## Fractional output scale and rotation
+
+- Add `--wlr-randr PATH` to the isolated MCP smoke to test a 1.25x, 90-degree headless output. The fixture checks two asymmetric PNG pixels, rejects the pre-change observation within its lifetime, and checks the exact GTK press/release coordinates before and after the change. The local sanitizer build and native K3 RISC-V build both passed.
+- Labwc now normalizes bounded integer-scale SHM root buffers to logical client-area pixels. The same screenshot coordinates still identify the same surface point, independently of the output transform. Client buffer transforms, viewports, and non-SHM buffers remain unsupported.
