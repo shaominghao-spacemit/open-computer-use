@@ -140,7 +140,11 @@ func sendLabwcTestClick(conn *net.UnixConn, compositorPID int, id uint64, box la
 	for i, value := range [...]int{box.X, box.Y, box.Width, box.Height, x, y} {
 		binary.LittleEndian.PutUint32(packet[12+4*i:], uint32(int32(value)))
 	}
-	if n, err := conn.Write(packet[:]); err != nil || n != len(packet) {
+	return exchangeLabwcClick(conn, packet[:])
+}
+
+func exchangeLabwcClick(conn *net.UnixConn, packet []byte) error {
+	if n, err := conn.Write(packet); err != nil || n != len(packet) {
 		return uncertain("click request could not be confirmed; observe before trying again")
 	}
 	var reply [2]byte
@@ -154,7 +158,7 @@ func sendLabwcTestClick(conn *net.UnixConn, compositorPID int, id uint64, box la
 	case 1:
 		return refusal(codeInvalidArgs, "invalid targeted click; no click sent")
 	case 2:
-		return refusal(codeStale, "window or geometry changed; no click sent")
+		return refusal(codeStale, "window or observation changed; no click sent")
 	case 3:
 		return refusal(codeStateUnavailable, "seat not available; no click sent")
 	default:

@@ -56,3 +56,9 @@
 - `labwc-test-capture` checks the capture channel's compositor PID against the Wayland socket peer and checks the requested window and client area against the instance snapshot. It validates reply dimensions, descriptor count and the sealed buffer before writing PNG to stdout.
 - The opt-in fixture decoded PNGs in memory and checked every pixel of both overlapping synthetic windows on the local ASAN/UBSAN build and on K3 RISC-V. Stale geometry produced no PNG. Go tests and `go vet` passed, including a race run of the capture and click protocol tests.
 - The diagnostic does not change the public screenshot or input tools. A diagnostic PNG does not authorize a click; a compositor-issued observation token is still needed for screenshot-based input.
+
+## Observation-bound click diagnostic
+
+- `labwc-test-observed-click` adopts both private channels, keeps the compositor-issued observation token in the process, and returns a length-prefixed PNG. The launcher may then send one image-relative point. The diagnostic refuses invalid points or a mismatched compositor and never falls back to global input.
+- The headless fixture checks the returned image before sending the point. On local ASAN/UBSAN and K3 RISC-V, each valid click reached its intended synthetic window, and covered points and expired observations added no button events.
+- The public screenshot, click, and drag tools are unchanged. The prototype still requires an exact 1:1 window-root capture and separate launcher-provided channels.

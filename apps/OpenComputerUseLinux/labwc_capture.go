@@ -54,6 +54,10 @@ func runLabwcTestCapture(args []string, stdout io.Writer) error {
 }
 
 func captureLabwcRoot(conn *net.UnixConn, pid int, id uint64, box labwcBox) (*image.RGBA, error) {
+	return requestLabwcRoot(conn, pid, id, box, nil)
+}
+
+func requestLabwcRoot(conn *net.UnixConn, pid int, id uint64, box labwcBox, token *labwcObservationToken) (*image.RGBA, error) {
 	if box.Width <= 0 || box.Height <= 0 || box.Width > labwcCaptureMaxPixels/box.Height ||
 		int(int32(box.X)) != box.X || int(int32(box.Y)) != box.Y {
 		return nil, errors.New("labwc capture dimensions exceed the pixel limit")
@@ -63,6 +67,9 @@ func captureLabwcRoot(conn *net.UnixConn, pid int, id uint64, box labwcBox) (*im
 	}
 	var packet [28]byte
 	copy(packet[:4], "LBS1")
+	if token != nil {
+		copy(packet[:4], "LBS2")
+	}
 	binary.LittleEndian.PutUint64(packet[4:12], id)
 	for i, value := range [...]int{box.X, box.Y, box.Width, box.Height} {
 		binary.LittleEndian.PutUint32(packet[12+4*i:], uint32(int32(value)))
@@ -70,11 +77,20 @@ func captureLabwcRoot(conn *net.UnixConn, pid int, id uint64, box labwcBox) (*im
 	if n, err := conn.Write(packet[:]); err != nil || n != len(packet) {
 		return nil, errors.New("labwc capture request failed")
 	}
-	return readLabwcCaptureReply(conn, box)
+	return readLabwcRootReply(conn, box, token)
 }
 
 func readLabwcCaptureReply(conn *net.UnixConn, box labwcBox) (*image.RGBA, error) {
-	var reply [17]byte
+	return readLabwcRootReply(conn, box, nil)
+}
+
+func readLabwcRootReply(conn *net.UnixConn, box labwcBox, token *labwcObservationToken) (*image.RGBA, error) {
+	wantSize, wantTag := 16, "LBR1"
+	if token != nil {
+		*token = labwcObservationToken{}
+		wantSize, wantTag = 16+len(*token), "LBR2"
+	}
+	var reply [33]byte
 	oob := make([]byte, syscall.CmsgSpace(8))
 	n, oobn, flags, _, err := conn.ReadMsgUnix(reply[:], oob)
 	// Inspect ancillary data before checking the reply so delivered FDs are
@@ -95,15 +111,20 @@ func readLabwcCaptureReply(conn *net.UnixConn, box labwcBox) (*image.RGBA, error
 		fds = append(fds, rights...)
 	}
 	if err != nil || parseErr != nil || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 ||
-		n != 16 || string(reply[:4]) != "LBR1" {
+		n != wantSize || string(reply[:4]) != wantTag {
 		return nil, errors.New("invalid labwc capture reply")
+	}
+	var received labwcObservationToken
+	if token != nil {
+		copy(received[:], reply[16:])
 	}
 	status := binary.LittleEndian.Uint32(reply[4:8])
 	w, h := binary.LittleEndian.Uint32(reply[8:12]), binary.LittleEndian.Uint32(reply[12:16])
-	if status == 1 && w == 0 && h == 0 && len(fds) == 0 {
+	if status == 1 && w == 0 && h == 0 && len(fds) == 0 && received == (labwcObservationToken{}) {
 		return nil, errors.New("labwc target window pixels unavailable")
 	}
-	if status != 0 || w != uint32(box.Width) || h != uint32(box.Height) || len(fds) != 1 {
+	if status != 0 || w != uint32(box.Width) || h != uint32(box.Height) || len(fds) != 1 ||
+		(token != nil && received == (labwcObservationToken{})) {
 		return nil, errors.New("labwc capture reply does not match the authorized window")
 	}
 	fd := fds[0]
@@ -126,6 +147,9 @@ func readLabwcCaptureReply(conn *net.UnixConn, box labwcBox) (*image.RGBA, error
 	}
 	for i := 0; i < len(pix); i += 4 {
 		pix[i], pix[i+2], pix[i+3] = pix[i+2], pix[i], 255
+	}
+	if token != nil {
+		*token = received
 	}
 	return &image.RGBA{Pix: pix, Stride: box.Width * 4, Rect: image.Rect(0, 0, box.Width, box.Height)}, nil
 }

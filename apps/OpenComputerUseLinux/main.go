@@ -1462,6 +1462,8 @@ func runCLI(args []string, stdout io.Writer) error {
 		return runLabwcTestClick(args[1:], stdout)
 	case "labwc-test-capture":
 		return runLabwcTestCapture(args[1:], stdout)
+	case "labwc-test-observed-click":
+		return runLabwcTestObservedClick(args[1:], os.Stdin, stdout)
 	case "doctor":
 		if len(args) > 1 && args[1] == "--json" {
 			return errors.New("doctor --json permission diagnostics are only supported on macOS")
