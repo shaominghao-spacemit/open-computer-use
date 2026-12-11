@@ -158,6 +158,7 @@ def fixture_device(path, *, keyboard=False):
 def smoke(args):
     from PIL import Image
 
+    toolkit = "Qt" if args.qt_fixture else "GTK"
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ocu-mcp-", dir="/tmp")))
         stack.callback(lambda: print(f"Isolated run finished: {root.name}", flush=True))
@@ -172,6 +173,13 @@ def smoke(args):
         env.update(LANG="C.UTF-8", WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1",
                    LABWC_UPDATE_ACTIVATION_ENV="0", XDG_SESSION_TYPE="wayland", GDK_BACKEND="wayland",
                    OPEN_COMPUTER_USE_ACTION_READ_BACK="0")
+        if args.qt_fixture:
+            env.update(QT_QPA_PLATFORM="wayland", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1",
+                       QT_WAYLAND_DISABLE_WINDOWDECORATION="1")
+
+        def fixture_cmd(flag):
+            return [args.qt_fixture, flag] if args.qt_fixture else [sys.executable, __file__, flag]
+
         config = root / "labwc"
         config.mkdir()
         (config / "rc.xml").write_text("<labwc_config/>", encoding="utf-8")
@@ -237,7 +245,7 @@ def smoke(args):
         stack.enter_context(fixture_device(runtime / env["WAYLAND_DISPLAY"]))
         if args.keyboard or args.text:
             stack.enter_context(fixture_device(runtime / env["WAYLAND_DISPLAY"], keyboard=True))
-        client = spawn(stack, [sys.executable, __file__, "--fixture"], env, stdout=subprocess.PIPE)
+        client = spawn(stack, fixture_cmd("--fixture"), env, stdout=subprocess.PIPE)
         doc = wait_view(client)
         box = next(v["content"] for v in doc["views"] if v["pid"] == client.pid and v["title"] == TITLE)
         if mcp is None:
@@ -355,11 +363,11 @@ def smoke(args):
                 assert call("press_key", key=key, observation_id=observed)["isError"], "key replay dispatched"
 
             # Opening a second synthetic window changes actual seat focus.
-            blocker = spawn(stack, [sys.executable, __file__, "--fixture"], env, stdout=subprocess.PIPE)
+            blocker = spawn(stack, fixture_cmd("--fixture"), env, stdout=subprocess.PIPE)
             wait_view(blocker)
             if not select.select([blocker.stdout], [], [], 3)[0] or blocker.stdout.readline() != b"keyboard-focus\n":
                 raise RuntimeError("second synthetic window did not obtain keyboard focus")
-            # Give both GTK clients time to finish their focus-change repaints.
+            # Give both clients time to finish their focus-change repaints.
             # Otherwise a new surface commit can invalidate the observation first.
             time.sleep(0.25)
             rejected = call("press_key", key="b", observation_id=observe())
@@ -367,7 +375,7 @@ def smoke(args):
             if select.select([blocker.stdout], [], [], 0.2)[0]:
                 raise RuntimeError("unexpected event in second synthetic window")
         if args.text:
-            editor = spawn(stack, [sys.executable, __file__, "--text-fixture"], env, stdout=subprocess.PIPE)
+            editor = spawn(stack, fixture_cmd("--text-fixture"), env, stdout=subprocess.PIPE)
             wait_view(editor)
             if not select.select([editor.stdout], [], [], 3)[0] or editor.stdout.readline() != b"keyboard-focus\n":
                 raise RuntimeError("synthetic text window did not obtain keyboard focus")
@@ -380,14 +388,14 @@ def smoke(args):
             result = call("type_text", app=target, text=TEST_TEXT)
             assert not result["isError"], result
             if not select.select([editor.stdout], [], [], 3)[0]:
-                raise RuntimeError("synthetic GTK entry did not change")
-            change = editor.stdout.readline().decode("ascii")
+                raise RuntimeError(f"synthetic {toolkit} entry did not change")
+            change = editor.stdout.readline().decode("utf-8")
             assert change.startswith("text-changed "), change
             assert json.loads(change.removeprefix("text-changed ")) == TEST_TEXT, change
             state = call("get_app_state", app=target, include_screenshot=False)
             assert not state["isError"] and TEST_TEXT in state["content"][0]["text"], state
             assert not select.select([editor.stdout], [], [], 0.2)[0], "extra text or keyboard event"
-            print("PASS: Unicode text inserted once and verified by GTK and AT-SPI", flush=True)
+            print(f"PASS: Unicode text inserted once and verified by {toolkit} and AT-SPI", flush=True)
         line = call("get_app_state", include_screenshot=False, max_tree_nodes=10)
         assert not line["isError"] and all(item["type"] != "image" for item in line["content"]), line
         events = bytearray()
@@ -417,7 +425,7 @@ def smoke(args):
             assert held and held[-1] == "held-motion 263 131", held
             assert all(line.startswith("held-motion ") for line in held), held
             print("PASS: same-window drag motion arrived before release and the next click succeeded", flush=True)
-        print("PASS: GTK received exactly the expected MCP button events", flush=True)
+        print(f"PASS: {toolkit} received exactly the expected MCP button events", flush=True)
         if args.launcher:
             mcp.stdin.close()
             code = mcp.wait(timeout=12)
@@ -442,6 +450,8 @@ if __name__ == "__main__":
         parser.add_argument("--text", action="store_true", help="also verify AT-SPI Unicode text insertion")
         parser.add_argument("--launcher", type=lambda arg: str(Path(arg).resolve(strict=True)),
                             help="stage the pair and exercise the trusted stdio launcher")
+        parser.add_argument("--qt-fixture", type=lambda arg: str(Path(arg).resolve(strict=True)),
+                            help="use the built synthetic Qt Widgets client instead of GTK")
         parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
         if not args.private_bus:

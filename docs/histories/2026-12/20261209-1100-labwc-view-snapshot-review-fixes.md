@@ -72,7 +72,7 @@
 ## Fractional output scale and rotation
 
 - Add `--wlr-randr PATH` to the isolated MCP smoke to test a 1.25x, 90-degree headless output. The fixture checks two asymmetric PNG pixels, rejects the pre-change observation within its lifetime, and checks the exact GTK press/release coordinates before and after the change. The local sanitizer build and native K3 RISC-V build both passed.
-- Labwc now normalizes bounded integer-scale SHM root buffers to logical client-area pixels. The same screenshot coordinates still identify the same surface point, independently of the output transform. Client buffer transforms, viewports, and non-SHM buffers remain unsupported.
+- At this stage labwc normalized bounded integer-scale SHM root buffers to logical client-area pixels. The same screenshot coordinates still identified the same surface point, independently of the output transform. That version refused all viewports; see the later Qt acceptance below.
 
 ## Same-window drag in controlled MCP
 
@@ -99,3 +99,8 @@
 
 - Pin one previously verified release pair for the entire session. The launcher verifies the new compositor's snapshot and kernel socket credentials before attaching OCU, and hands off only the explicitly permitted private descriptors. It never installs a desktop session or opens an MCP listener.
 - Four isolated tests cover the readiness identity gates. The full GTK smoke through the launcher passed locally and on K3 RISC-V, including rejection of an unexpected selected release and cleanup of the Wayland socket and view snapshot after MCP EOF. The system compositor and its backup were unchanged. The real SDDM/LXQt path remains untested.
+
+## Native Qt Widgets acceptance
+
+- The synthetic Qt 6 client initially failed capture even at 1×: its Wayland trace showed a destination-only viewport with a full SHM buffer. Labwc now verifies and samples that mapping into logical content pixels, while source crops and other unsupported surfaces remain refused.
+- The Qt 6 smoke passed on host ASAN/UBSAN and K3 RISC-V using the controlled launcher: image and pointer mapping at 1.25×/90°, stale observation refusal, drag and release, targeted keys, one Unicode edit verified via AT-SPI, and orderly MCP EOF. GTK passed again on the sanitizer build. The K3 Qt development headers were only extracted into a private test tree; no desktop packages or session files were installed.

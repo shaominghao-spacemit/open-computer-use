@@ -45,6 +45,19 @@ supported by the selected release. A real SDDM/LXQt launch is separate and
 requires explicit agreement on the test window, allowed operations, exclusive
 board use, and the session restart.
 
+To exercise a native Qt 6 Widgets client instead, build the synthetic fixture
+with a C++17 compiler, Qt 6 development headers and the Qt Wayland runtime:
+
+```sh
+c++ -std=c++17 -fPIC scripts/tests/linux-labwc-qt-fixture.cpp \
+    $(pkg-config --cflags --libs Qt6Widgets) -o "$QT_FIXTURE"
+```
+
+Add `--qt-fixture "$QT_FIXTURE"` to the smoke command. The Qt run requires a
+labwc build supporting destination-only viewports over a full SHM buffer. It
+verifies the same screenshot mapping and native tool actions without starting
+LXQt or reading an existing desktop session.
+
 ## Start a controlled session
 
 A trusted stdio MCP host can run the launcher in a fresh login context after
