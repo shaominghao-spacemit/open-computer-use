@@ -122,7 +122,7 @@ func (s *appSnapshot) renderedText() string {
 	}
 	lines = append(lines, s.TreeLines...)
 	if s.observationID != "" && s.ScreenshotPNGBase64 != "" {
-		lines = append(lines, "For one coordinate click, pass observation_id="+s.observationID+" (valid for at most two seconds).")
+		lines = append(lines, "For one coordinate click or same-window drag, pass observation_id="+s.observationID+" (valid for at most two seconds).")
 	}
 	if s.ScreenshotOmitted {
 		lines = append(lines, "Screenshot omitted by include_screenshot=false")
@@ -316,7 +316,11 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 			floatValue(optionalFloat(args, "pages"), 1),
 		)
 	case "drag":
-		return s.drag(
+		id := optionalString(args, "observation_id")
+		if _, provided := args["observation_id"]; provided && id == "" {
+			return textResult("observation_id must be a nonempty string", true)
+		}
+		return s.dragWithObservation(id,
 			requiredString(args, "app"),
 			requiredFloat(args, "from_x"),
 			requiredFloat(args, "from_y"),
@@ -502,6 +506,10 @@ func (s *service) scroll(app, direction, elementIndex string, pages float64) too
 }
 
 func (s *service) drag(app string, fromX, fromY, toX, toY *float64) toolCallResult {
+	return s.dragWithObservation("", app, fromX, fromY, toX, toY)
+}
+
+func (s *service) dragWithObservation(id, app string, fromX, fromY, toX, toY *float64) toolCallResult {
 	if app == "" {
 		return textResult("Missing required argument: app", true)
 	}
@@ -524,9 +532,21 @@ func (s *service) drag(app string, fromX, fromY, toX, toY *float64) toolCallResu
 	if reason := snapshot.screenshotCoordinateError(); reason != "" {
 		return textResult(reason, true)
 	}
+	var observation *labwcToolObservation
+	if s.labwc == nil {
+		if id != "" {
+			return textResult("An observation ID is only accepted for controlled labwc drags.", true)
+		}
+	} else {
+		var err error
+		observation, err = s.labwc.take(snapshot, id, *fromX, *fromY, [2]float64{*toX, *toY})
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+	}
 	return s.actionResult(app, linuxRequest{Tool: "drag", App: app, FromX: fromX, FromY: fromY,
 		ToX: toX, ToY: toY, WindowBounds: snapshot.WindowBounds,
-		screenshotWindow: snapshot.window})
+		screenshotWindow: snapshot.window, observation: observation})
 }
 
 func (s *service) typeText(app, text, keyMethod string) toolCallResult {
@@ -600,7 +620,7 @@ func (s *service) actionResult(app string, request linuxRequest) toolCallResult 
 			snapshot.ScreenshotUnavailable = "the screen may have changed after the last action; call get_app_state again"
 		}
 		if request.observation != nil {
-			return textResult("Targeted click queued; application effect unverified.", false)
+			return textResult("Targeted "+request.Tool+" queued; application effect unverified.", false)
 		}
 		return textResult("ok", false)
 	}
@@ -1874,9 +1894,12 @@ func handleMCPRequest(request map[string]any, svc *service) map[string]any {
 		tools := toolDefinitions()
 		if svc.labwc != nil {
 			for _, tool := range tools {
-				if tool.Name == "click" {
+				switch tool.Name {
+				case "click":
 					tool.InputSchema["properties"].(map[string]any)["observation_id"] = stringProperty(
 						"Required for coordinate clicks in this controlled session. Copy it from the specific screenshot used to choose x/y.")
+				case "drag":
+					tool.InputSchema["properties"].(map[string]any)["observation_id"] = stringProperty("Required in this controlled session. Both endpoints must be integer pixel coordinates in this same screenshot.")
 				}
 			}
 		}

@@ -104,3 +104,31 @@ func sendLabwcObservedClick(conn *net.UnixConn, pid int, token labwcObservationT
 	binary.LittleEndian.PutUint32(packet[24:28], uint32(y))
 	return exchangeLabwcClick(conn, packet[:])
 }
+
+const labwcMaxDragDistance = 2048
+
+func sendLabwcObservedDrag(conn *net.UnixConn, pid int, token labwcObservationToken, points [4]int) error {
+	if token == (labwcObservationToken{}) {
+		return refusal(codeInvalidArgs, "invalid observation; no drag sent")
+	}
+	for _, value := range points {
+		if value < 0 || int(int32(value)) != value {
+			return refusal(codeInvalidArgs, "invalid pixel coordinate; no drag sent")
+		}
+	}
+	dx, dy := points[0]-points[2], points[1]-points[3]
+	if dx == 0 && dy == 0 || dx < -labwcMaxDragDistance || dx > labwcMaxDragDistance ||
+		dy < -labwcMaxDragDistance || dy > labwcMaxDragDistance {
+		return refusal(codeInvalidArgs, "invalid drag distance; no drag sent")
+	}
+	if err := checkLabwcChannelIdentity(conn, pid); err != nil {
+		return errLabwcObservedClickIdentity
+	}
+	var packet [36]byte
+	copy(packet[:4], "LBD1")
+	copy(packet[4:20], token[:])
+	for i, value := range points {
+		binary.LittleEndian.PutUint32(packet[20+4*i:], uint32(value))
+	}
+	return exchangeLabwcPointer(conn, packet[:], "drag", "drag path")
+}

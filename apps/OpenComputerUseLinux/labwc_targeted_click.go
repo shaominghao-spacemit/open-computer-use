@@ -144,24 +144,28 @@ func sendLabwcTestClick(conn *net.UnixConn, compositorPID int, id uint64, box la
 }
 
 func exchangeLabwcClick(conn *net.UnixConn, packet []byte) error {
+	return exchangeLabwcPointer(conn, packet, "click", "point")
+}
+
+func exchangeLabwcPointer(conn *net.UnixConn, packet []byte, action, hit string) error {
 	if n, err := conn.Write(packet); err != nil || n != len(packet) {
-		return uncertain("click request could not be confirmed; observe before trying again")
+		return uncertain(action + " request could not be confirmed; observe before trying again")
 	}
 	var reply [2]byte
 	n, _, flags, _, err := conn.ReadMsgUnix(reply[:], nil)
 	if err != nil || n != 1 || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 || reply[0] > 4 {
-		return uncertain("click reply missing or invalid; observe before trying again")
+		return uncertain(action + " reply missing or invalid; observe before trying again")
 	}
 	switch reply[0] {
 	case 0:
 		return nil
 	case 1:
-		return refusal(codeInvalidArgs, "invalid targeted click; no click sent")
+		return refusalf(codeInvalidArgs, "invalid targeted %s; no %s sent", action, action)
 	case 2:
-		return refusal(codeStale, "window or observation changed; no click sent")
+		return refusalf(codeStale, "window or observation changed; no %s sent", action)
 	case 3:
-		return refusal(codeStateUnavailable, "seat not available; no click sent")
+		return refusalf(codeStateUnavailable, "seat not available; no %s sent", action)
 	default:
-		return refusal(codeStateUnavailable, "point does not hit the target surface; no click sent")
+		return refusalf(codeStateUnavailable, "%s does not hit the target surface; no %s sent", hit, action)
 	}
 }

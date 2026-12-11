@@ -73,3 +73,8 @@
 
 - Add `--wlr-randr PATH` to the isolated MCP smoke to test a 1.25x, 90-degree headless output. The fixture checks two asymmetric PNG pixels, rejects the pre-change observation within its lifetime, and checks the exact GTK press/release coordinates before and after the change. The local sanitizer build and native K3 RISC-V build both passed.
 - Labwc now normalizes bounded integer-scale SHM root buffers to logical client-area pixels. The same screenshot coordinates still identify the same surface point, independently of the output transform. Client buffer transforms, viewports, and non-SHM buffers remain unsupported.
+
+## Same-window drag in controlled MCP
+
+- Controlled `drag` requires the same kind of one-use `observation_id` as coordinate `click`, with two distinct integer points in the observed image and at most 2048 logical pixels of movement per axis. It uses the private `LBD1` request; the compositor checks the same-root path before pressing and queues motion and release in one callback. It cannot perform cross-window drag-and-drop or retry an uncertain delivery.
+- Add `--drag` to the isolated MCP smoke and use a labwc build that supports `LBD1`. On both local ASAN/UBSAN and K3 RISC-V with the 1.25x/90-degree output, GTK received the expected press, held motion and release, followed by a successful click. A missing, invalid, or replayed observation produced no extra buttons. The default runtime and keyboard gate are unchanged.

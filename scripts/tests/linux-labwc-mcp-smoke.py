@@ -34,13 +34,24 @@ def fixture():
     css.load_from_data(b"window { background-image: linear-gradient(to bottom right, "
                        b"#306090 0%, #306090 40%, #a04020 60%, #a04020 100%); }")
     window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+    window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
+                      Gdk.EventMask.POINTER_MOTION_MASK)
+    held = False
+
     def record_button(_, event, kind):
+        nonlocal held
         # GTK emits an additional 2BUTTON_PRESS signal for a quick second click.
         if event.type in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+            held = event.type == Gdk.EventType.BUTTON_PRESS
             print(f"{kind} {event.button} {int(event.x)} {int(event.y)}", flush=True)
         return True
 
+    def record_motion(_, event):
+        if held:
+            print(f"held-motion {int(event.x)} {int(event.y)}", flush=True)
+        return True
+
+    window.connect("motion-notify-event", record_motion)
     for signal in ("button-press-event", "button-release-event"):
         window.connect(signal, record_button, signal)
     window.show_all()
@@ -255,13 +266,46 @@ def smoke(args):
             assert not result["isError"] and "queued" in result["content"][0]["text"], result
             expected.extend(("button-press-event 1 263 131", "button-release-event 1 263 131"))
             print("PASS: 1.25x/90-degree output preserved image mapping and rejected the old observation", flush=True)
+        if args.drag:
+            coords = dict(from_x=37, from_y=53, to_x=263, to_y=131)
+            assert "observation_id" in next(tool for tool in listed if tool["name"] == "drag")["inputSchema"]["properties"]
+            assert call("drag", **coords)["isError"], "drag without observation dispatched"
+            invalid = observe()
+            assert call("drag", observation_id=invalid, **{**coords, "to_x": box["width"]})["isError"]
+            assert call("drag", observation_id=invalid, **coords)["isError"], "invalid drag did not consume the observation"
+            observed = observe()
+            result = call("drag", observation_id=observed, **coords)
+            assert not result["isError"] and "Targeted drag queued" in result["content"][0]["text"], result
+            assert call("drag", observation_id=observed, **coords)["isError"], "drag replay dispatched"
+            assert call("click", x=37, y=53, observation_id=observed)["isError"], "drag observation reused for click"
+            result = call("click", x=37, y=53, observation_id=observe())
+            assert not result["isError"] and "Targeted click queued" in result["content"][0]["text"], result
+            expected.extend(("button-press-event 1 37 53", "button-release-event 1 263 131",
+                             "button-press-event 1 37 53", "button-release-event 1 37 53"))
         line = call("get_app_state", include_screenshot=False, max_tree_nodes=10)
         assert not line["isError"] and all(item["type"] != "image" for item in line["content"]), line
-        if not select.select([client.stdout], [], [], 3)[0]:
-            raise RuntimeError("GTK received no buttons")
-        events = os.read(client.stdout.fileno(), 4096).decode().splitlines()
-        assert events == expected, events
-        print("PASS: GTK received exactly the expected MCP click events", flush=True)
+        events = bytearray()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            received = events.count(b"button-release-event")
+            timeout = min(0.2, deadline - time.monotonic()) if received >= len(expected) // 2 else deadline - time.monotonic()
+            if not select.select([client.stdout], [], [], max(0, timeout))[0]:
+                break
+            chunk = os.read(client.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            events.extend(chunk)
+        lines = events.decode().splitlines()
+        buttons = [line for line in lines if line.startswith("button-")]
+        assert buttons == expected, lines
+        if args.drag:
+            release = lines.index("button-release-event 1 263 131", 0 if not args.wlr_randr else lines.index("button-release-event 1 263 131") + 1)
+            start = max(i for i in range(release) if lines[i] == "button-press-event 1 37 53")
+            held = lines[start + 1:release]
+            assert held and held[-1] == "held-motion 263 131", held
+            assert all(line.startswith("held-motion ") for line in held), held
+            print("PASS: same-window drag motion arrived before release and the next click succeeded", flush=True)
+        print("PASS: GTK received exactly the expected MCP button events", flush=True)
 
 
 if __name__ == "__main__":
@@ -273,6 +317,7 @@ if __name__ == "__main__":
         parser.add_argument("--ocu", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
         parser.add_argument("--wlr-randr", type=lambda arg: str(Path(arg).resolve(strict=True)),
                             help="also verify a 1.25x, 90-degree headless output")
+        parser.add_argument("--drag", action="store_true", help="also verify observation-bound drag delivery")
         parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
         if not args.private_bus:

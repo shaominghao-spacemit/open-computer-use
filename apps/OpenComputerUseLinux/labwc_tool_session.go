@@ -144,30 +144,48 @@ func (s *labwcToolSession) captureWindow(window *accessible, snapshot *appSnapsh
 	return nil
 }
 
-func (s *labwcToolSession) take(snapshot *appSnapshot, id string, x, y float64) (*labwcToolObservation, error) {
+func (s *labwcToolSession) take(snapshot *appSnapshot, id string, x, y float64, ends ...[2]float64) (*labwcToolObservation, error) {
 	obs := s.active
 	if obs == nil || id == "" || obs.id != id || snapshot == nil || snapshot.observationID != id ||
 		snapshot.window != obs.window || !time.Now().Before(obs.expires) {
-		return nil, refusal(codeStale, "a current observation_id from the target screenshot is required; no click sent")
+		return nil, refusal(codeStale, "a current observation_id from the target screenshot is required; no input sent")
 	}
 	// Consume a recognized observation before validation or any potentially ambiguous send.
 	s.active = nil
-	if !(x >= 0 && y >= 0 && x < float64(obs.content.Width) && y < float64(obs.content.Height)) ||
-		x != math.Trunc(x) || y != math.Trunc(y) {
-		return nil, refusal(codeInvalidArgs, "click requires integer pixel coordinates inside the image; no click sent")
+	inside := func(x, y float64) bool {
+		return x >= 0 && y >= 0 && x < float64(obs.content.Width) && y < float64(obs.content.Height) &&
+			x == math.Trunc(x) && y == math.Trunc(y)
+	}
+	if !inside(x, y) || len(ends) > 1 || (len(ends) == 1 && !inside(ends[0][0], ends[0][1])) {
+		return nil, refusal(codeInvalidArgs, "integer pixel coordinates inside the image are required; no input sent")
+	}
+	if len(ends) == 1 {
+		dx, dy := math.Abs(x-ends[0][0]), math.Abs(y-ends[0][1])
+		if dx == 0 && dy == 0 || dx > labwcMaxDragDistance || dy > labwcMaxDragDistance {
+			return nil, refusal(codeInvalidArgs, "drag endpoints must be distinct and at most 2048 pixels apart per axis; no input sent")
+		}
 	}
 	return obs, nil
 }
 
-func (s *labwcToolSession) sendClick(window *accessible, obs *labwcToolObservation, x, y int) error {
-	if window == nil || window.ref() != obs.window || !time.Now().Before(obs.expires) {
-		return refusal(codeStale, "window or observation changed; no click sent")
+func (s *labwcToolSession) sendPointer(window *accessible, request linuxRequest) error {
+	obs := request.observation
+	if obs == nil || window == nil || window.ref() != obs.window || !time.Now().Before(obs.expires) {
+		return refusal(codeStale, "window or observation changed; no input sent")
 	}
 	pid, view, err := controlledLabwcView(window)
 	if err != nil || pid != obs.instance || view.ID != obs.view || view.Content != obs.content || !time.Now().Before(obs.expires) {
-		return refusal(codeStale, "labwc window or observation changed; no click sent")
+		return refusal(codeStale, "labwc window or observation changed; no input sent")
 	}
-	err = sendLabwcObservedClick(s.click, pid, obs.token, x, y)
+	switch request.Tool {
+	case "click":
+		err = sendLabwcObservedClick(s.click, pid, obs.token, int(*request.X), int(*request.Y))
+	case "drag":
+		err = sendLabwcObservedDrag(s.click, pid, obs.token,
+			[4]int{int(*request.FromX), int(*request.FromY), int(*request.ToX), int(*request.ToY)})
+	default:
+		return refusal(codeNotSupported, "unsupported labwc pointer action; no input sent")
+	}
 	var failure *toolError
 	if errors.Is(err, errLabwcObservedClickIdentity) ||
 		(errors.As(err, &failure) && failure.delivery == deliveryUncertain) {

@@ -104,14 +104,17 @@ type actionTarget struct {
 // performResolved sends the action to the target resolveAction found.
 func performResolved(at actionTarget, request linuxRequest) (delivered, error) {
 	app, window, bounds, element := at.app, at.window, at.bounds, at.element
+	if request.observation != nil {
+		if request.labwc == nil || element != nil {
+			return delivered{}, refusal(codeStateUnavailable, "no authorized labwc pointer action; no input sent")
+		}
+		if err := request.labwc.sendPointer(window, request); err != nil {
+			return delivered{}, err
+		}
+		return unverifiedVia("labwc_observed_" + request.Tool), nil
+	}
 	switch request.Tool {
 	case "click":
-		if request.observation != nil {
-			if err := request.labwc.sendClick(window, request.observation, int(*request.X), int(*request.Y)); err != nil {
-				return delivered{}, err
-			}
-			return unverifiedVia("labwc_observed_click"), nil
-		}
 		return performClick(app, window, bounds, request, element)
 	case "perform_secondary_action":
 		return invokeSecondaryAction(element, request.Action)
