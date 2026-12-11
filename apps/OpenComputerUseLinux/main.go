@@ -199,6 +199,7 @@ type linuxRequest struct {
 	screenshotWindow atspiRef
 	labwc            *labwcToolSession
 	observation      *labwcToolObservation
+	labwcKey         labwcKeyStroke
 }
 
 type textLimit struct {
@@ -338,7 +339,11 @@ func (s *service) callTool(name string, args map[string]any) toolCallResult {
 		if err != nil {
 			return textResult(err.Error(), true)
 		}
-		return s.pressKey(requiredString(args, "app"), requiredString(args, "key"), keyMethod)
+		id := optionalString(args, "observation_id")
+		if _, provided := args["observation_id"]; provided && id == "" {
+			return textResult("observation_id must be a nonempty string", true)
+		}
+		return s.pressKeyWithObservation(id, requiredString(args, "app"), requiredString(args, "key"), keyMethod)
 	case "set_value":
 		value, ok := args["value"].(string)
 		if !ok {
@@ -566,6 +571,10 @@ func (s *service) typeText(app, text, keyMethod string) toolCallResult {
 }
 
 func (s *service) pressKey(app, key, keyMethod string) toolCallResult {
+	return s.pressKeyWithObservation("", app, key, keyMethod)
+}
+
+func (s *service) pressKeyWithObservation(id, app, key, keyMethod string) toolCallResult {
 	if app == "" {
 		return textResult("Missing required argument: app", true)
 	}
@@ -575,10 +584,26 @@ func (s *service) pressKey(app, key, keyMethod string) toolCallResult {
 	if keyMethod == "sky_key" {
 		return textResult("key_method 'sky_key' is not supported on Linux", true)
 	}
-	if s.currentSnapshot(app) == nil {
+	snapshot := s.currentSnapshot(app)
+	if snapshot == nil {
 		return textResult("No app state is available for "+app+". Run get_app_state before action tools.", true)
 	}
-	return s.actionResult(app, linuxRequest{Tool: "press_key", App: app, Key: key})
+	request := linuxRequest{Tool: "press_key", App: app, Key: key}
+	if s.labwc != nil && s.labwc.keyboard != nil {
+		obs, err := s.labwc.takeObservation(snapshot, id)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		stroke, err := parseLabwcKeyStroke(key)
+		if err != nil {
+			return textResult(err.Error(), true)
+		}
+		request.observation = obs
+		request.labwcKey = stroke
+	} else if id != "" {
+		return textResult("An observation ID for press_key requires a private labwc keyboard channel.", true)
+	}
+	return s.actionResult(app, request)
 }
 
 func (s *service) setValue(app, elementIndex, value string) toolCallResult {
@@ -620,6 +645,9 @@ func (s *service) actionResult(app string, request linuxRequest) toolCallResult 
 			snapshot.ScreenshotUnavailable = "the screen may have changed after the last action; call get_app_state again"
 		}
 		if request.observation != nil {
+			if request.Tool == "press_key" {
+				return textResult("Targeted key queued; application effect unverified.", false)
+			}
 			return textResult("Targeted "+request.Tool+" queued; application effect unverified.", false)
 		}
 		return textResult("ok", false)
@@ -1900,6 +1928,10 @@ func handleMCPRequest(request map[string]any, svc *service) map[string]any {
 						"Required for coordinate clicks in this controlled session. Copy it from the specific screenshot used to choose x/y.")
 				case "drag":
 					tool.InputSchema["properties"].(map[string]any)["observation_id"] = stringProperty("Required in this controlled session. Both endpoints must be integer pixel coordinates in this same screenshot.")
+				case "press_key":
+					if svc.labwc.keyboard != nil {
+						tool.InputSchema["properties"].(map[string]any)["observation_id"] = stringProperty("Required for targeted keys. Copy it from the current screenshot of the window that already has keyboard focus.")
+					}
 				}
 			}
 		}

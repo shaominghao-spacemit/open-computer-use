@@ -78,3 +78,9 @@
 
 - Controlled `drag` requires the same kind of one-use `observation_id` as coordinate `click`, with two distinct integer points in the observed image and at most 2048 logical pixels of movement per axis. It uses the private `LBD1` request; the compositor checks the same-root path before pressing and queues motion and release in one callback. It cannot perform cross-window drag-and-drop or retry an uncertain delivery.
 - Add `--drag` to the isolated MCP smoke and use a labwc build that supports `LBD1`. On both local ASAN/UBSAN and K3 RISC-V with the 1.25x/90-degree output, GTK received the expected press, held motion and release, followed by a successful click. A missing, invalid, or replayed observation produced no extra buttons. The default runtime and keyboard gate are unchanged.
+
+## Focus-verified keyboard in controlled MCP
+
+- An optional `--labwc-keyboard-fd FD` accepts a third, distinct inherited socket. With this channel enabled, `press_key` requires the screenshot's one-use `observation_id`. The compositor verifies the observed root is still the actual keyboard recipient and resolves the key against the current layout. It does not change focus. A refusal or ambiguous acknowledgement never falls back to another input path.
+- The private channel supports printable ASCII and selected navigation/function keys, with modifiers supported by the current keymap. Use explicit `Ctrl` or `Win`; Command aliases with context-dependent semantics are refused. Existing AT-SPI text operations and sessions without the third channel keep their previous behavior.
+- Add `--keyboard` to the isolated MCP smoke. Local ASAN/UBSAN and native K3 RISC-V runs with `--drag` and the 1.25x/90-degree output verified balanced `Ctrl+a`, `Shift+a`, and `b` events, restoration of modifiers, and refusal after a second synthetic window took focus. No event reached the second window on the refused request.

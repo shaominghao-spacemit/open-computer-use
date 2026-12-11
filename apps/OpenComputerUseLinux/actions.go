@@ -106,9 +106,9 @@ func performResolved(at actionTarget, request linuxRequest) (delivered, error) {
 	app, window, bounds, element := at.app, at.window, at.bounds, at.element
 	if request.observation != nil {
 		if request.labwc == nil || element != nil {
-			return delivered{}, refusal(codeStateUnavailable, "no authorized labwc pointer action; no input sent")
+			return delivered{}, refusal(codeStateUnavailable, "no authorized labwc action; no input sent")
 		}
-		if err := request.labwc.sendPointer(window, request); err != nil {
+		if err := request.labwc.sendObservedInput(window, request); err != nil {
 			return delivered{}, err
 		}
 		return unverifiedVia("labwc_observed_" + request.Tool), nil

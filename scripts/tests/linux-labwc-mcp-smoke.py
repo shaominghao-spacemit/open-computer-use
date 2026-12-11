@@ -54,6 +54,14 @@ def fixture():
     window.connect("motion-notify-event", record_motion)
     for signal in ("button-press-event", "button-release-event"):
         window.connect(signal, record_button, signal)
+    def record_key(_, event, kind):
+        mask = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        print(f"{kind} {event.keyval} {int(event.state & mask)}", flush=True)
+        return True
+
+    for signal in ("key-press-event", "key-release-event"):
+        window.connect(signal, record_key, signal)
+    window.connect("focus-in-event", lambda *_: print("keyboard-focus", flush=True))
     window.show_all()
     Gtk.main()
 
@@ -77,9 +85,9 @@ def spawn(stack, command, env, *, pass_fds=(), **kwargs):
     return proc
 
 
-def fixture_pointer(path):
-    # A headless seat needs an inert pointer device before GTK binds wl_pointer.
-    # Never send motion or button messages on this connection.
+def fixture_device(path, *, keyboard=False):
+    # Inert devices advertise the corresponding seat capabilities in headless mode.
+    # This connection never sends motion, button, or key events.
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.settimeout(3)
     conn.connect(str(path))
@@ -99,8 +107,9 @@ def fixture_pointer(path):
     try:
         send(1, 1, struct.pack("=I", 2))  # wl_display.get_registry
         send(1, 0, struct.pack("=I", 3))  # wl_display.sync
-        manager = b"zwlr_virtual_pointer_manager_v1\0"
-        global_name = None
+        manager = (b"zwp_virtual_keyboard_manager_v1\0" if keyboard
+                   else b"zwlr_virtual_pointer_manager_v1\0")
+        global_name = seat_name = None
         while True:
             obj, header = struct.unpack("=II", receive(8))
             body = receive((header >> 16) - 8)
@@ -108,18 +117,28 @@ def fixture_pointer(path):
                 name, size = struct.unpack_from("=II", body)
                 if body[8:8 + size] == manager:
                     global_name = name
+                elif body[8:8 + size] == b"wl_seat\0":
+                    seat_name = name
             if obj == 3:
                 break
-        if global_name is None:
-            raise RuntimeError("headless compositor did not advertise a fixture pointer manager")
-        send(2, 0, struct.pack("=II", global_name, len(manager))
-             + manager.ljust((len(manager) + 3) & ~3, b"\0") + struct.pack("=II", 1, 4))
-        send(4, 0, struct.pack("=II", 0, 5))  # create_virtual_pointer, default seat
-        send(1, 0, struct.pack("=I", 6))
+        if global_name is None or (keyboard and seat_name is None):
+            raise RuntimeError("headless compositor did not advertise the fixture device globals")
+
+        def bind(name, interface, obj):
+            send(2, 0, struct.pack("=II", name, len(interface))
+                 + interface.ljust((len(interface) + 3) & ~3, b"\0") + struct.pack("=II", 1, obj))
+
+        bind(global_name, manager, 4)
+        seat, device, barrier = 0, 5, 6
+        if keyboard:
+            seat, device, barrier = 5, 6, 7
+            bind(seat_name, b"wl_seat\0", seat)
+        send(4, 0, struct.pack("=II", seat, device))
+        send(1, 0, struct.pack("=I", barrier))
         while True:
             obj, header = struct.unpack("=II", receive(8))
             receive((header >> 16) - 8)
-            if obj == 6:
+            if obj == barrier:
                 break
         return conn
     except BaseException:
@@ -149,16 +168,24 @@ def smoke(args):
         (config / "rc.xml").write_text("<labwc_config/>", encoding="utf-8")
         for name in ("autostart", "shutdown", "environment"):
             (config / name).touch()
-        capture, cap_labwc = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        click, click_labwc = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        for sock in (capture, cap_labwc, click, click_labwc):
-            stack.enter_context(sock)
+        sockets = [("capture", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)),
+                   ("click", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET))]
+        if args.keyboard:
+            sockets.append(("keyboard", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)))
+            env.update(XKB_DEFAULT_RULES="evdev", XKB_DEFAULT_MODEL="pc105", XKB_DEFAULT_LAYOUT="us",
+                       XKB_DEFAULT_VARIANT="", XKB_DEFAULT_OPTIONS="")
+        labwc_cmd = [args.labwc, "-C", str(config)]
+        mcp_cmd = [args.ocu, "mcp"]
+        for name, host_sock, labwc_sock in sockets:
+            stack.enter_context(host_sock)
+            stack.enter_context(labwc_sock)
+            labwc_cmd += [f"--computer-use-{name}-fd", str(labwc_sock.fileno())]
+            mcp_cmd += [f"--labwc-{name}-fd", str(host_sock.fileno())]
         logs = stack.enter_context(open(root / "labwc.log", "w+"))
-        server = spawn(stack, [args.labwc, "-C", str(config), "--computer-use-capture-fd", str(cap_labwc.fileno()),
-                               "--computer-use-click-fd", str(click_labwc.fileno())], env,
-                       pass_fds=(cap_labwc.fileno(), click_labwc.fileno()), stdout=logs, stderr=logs)
-        cap_labwc.close()
-        click_labwc.close()
+        server = spawn(stack, labwc_cmd, env, pass_fds=tuple(sock.fileno() for _, _, sock in sockets),
+                       stdout=logs, stderr=logs)
+        for _, _, sock in sockets:
+            sock.close()
         runtime = Path(env["XDG_RUNTIME_DIR"])
         exported = runtime / "labwc" / f"views-{server.pid}.json"
 
@@ -176,15 +203,16 @@ def smoke(args):
             raise RuntimeError(f"isolated compositor or window not ready:\n{logs.read()}")
 
         env["WAYLAND_DISPLAY"] = wait_view()["wayland_display"]
-        stack.enter_context(fixture_pointer(runtime / env["WAYLAND_DISPLAY"]))
+        stack.enter_context(fixture_device(runtime / env["WAYLAND_DISPLAY"]))
+        if args.keyboard:
+            stack.enter_context(fixture_device(runtime / env["WAYLAND_DISPLAY"], keyboard=True))
         client = spawn(stack, [sys.executable, __file__, "--fixture"], env, stdout=subprocess.PIPE)
         doc = wait_view(client)
         box = next(v["content"] for v in doc["views"] if v["pid"] == client.pid and v["title"] == TITLE)
-        mcp = spawn(stack, [args.ocu, "mcp", "--labwc-capture-fd", str(capture.fileno()),
-                            "--labwc-click-fd", str(click.fileno())], env,
-                    pass_fds=(capture.fileno(), click.fileno()), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        capture.close()
-        click.close()
+        mcp = spawn(stack, mcp_cmd, env, pass_fds=tuple(sock.fileno() for _, sock, _ in sockets),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        for _, sock, _ in sockets:
+            sock.close()
         next_id = 0
 
         def rpc(method, params=None):
@@ -282,6 +310,30 @@ def smoke(args):
             assert not result["isError"] and "Targeted click queued" in result["content"][0]["text"], result
             expected.extend(("button-press-event 1 37 53", "button-release-event 1 263 131",
                              "button-press-event 1 37 53", "button-release-event 1 37 53"))
+        if args.keyboard:
+            assert "observation_id" in next(tool for tool in listed if tool["name"] == "press_key")["inputSchema"]["properties"]
+            assert call("press_key", key="b")["isError"], "key without an observation dispatched"
+            invalid = observe()
+            assert call("press_key", key="CapsLock", observation_id=invalid)["isError"]
+            assert call("press_key", key="b", observation_id=invalid)["isError"], "invalid key did not consume observation"
+            for key in ("Ctrl+a", "Shift+a", "b"):
+                observed = observe()
+                result = call("press_key", key=key, observation_id=observed)
+                assert not result["isError"] and "Targeted key queued" in result["content"][0]["text"], result
+                assert call("press_key", key=key, observation_id=observed)["isError"], "key replay dispatched"
+
+            # Opening a second synthetic window changes actual seat focus.
+            blocker = spawn(stack, [sys.executable, __file__, "--fixture"], env, stdout=subprocess.PIPE)
+            wait_view(blocker)
+            if not select.select([blocker.stdout], [], [], 3)[0] or blocker.stdout.readline() != b"keyboard-focus\n":
+                raise RuntimeError("second synthetic window did not obtain keyboard focus")
+            # Give both GTK clients time to finish their focus-change repaints.
+            # Otherwise a new surface commit can invalidate the observation first.
+            time.sleep(0.25)
+            rejected = call("press_key", key="b", observation_id=observe())
+            assert rejected["isError"] and "does not hold keyboard focus" in rejected["content"][0]["text"], rejected
+            if select.select([blocker.stdout], [], [], 0.2)[0]:
+                raise RuntimeError("unexpected event in second synthetic window")
         line = call("get_app_state", include_screenshot=False, max_tree_nodes=10)
         assert not line["isError"] and all(item["type"] != "image" for item in line["content"]), line
         events = bytearray()
@@ -298,6 +350,12 @@ def smoke(args):
         lines = events.decode().splitlines()
         buttons = [line for line in lines if line.startswith("button-")]
         assert buttons == expected, lines
+        if args.keyboard:
+            keys = [line for line in lines if line.startswith("key-")]
+            expected_keys = [f"key-{kind}-event {sym} {mods}"
+                             for sym, mods in ((97, 4), (65, 1), (98, 0)) for kind in ("press", "release")]
+            assert keys == expected_keys, lines
+            print("PASS: scoped keyboard modifiers and actual focus verified", flush=True)
         if args.drag:
             release = lines.index("button-release-event 1 263 131", 0 if not args.wlr_randr else lines.index("button-release-event 1 263 131") + 1)
             start = max(i for i in range(release) if lines[i] == "button-press-event 1 37 53")
@@ -318,6 +376,7 @@ if __name__ == "__main__":
         parser.add_argument("--wlr-randr", type=lambda arg: str(Path(arg).resolve(strict=True)),
                             help="also verify a 1.25x, 90-degree headless output")
         parser.add_argument("--drag", action="store_true", help="also verify observation-bound drag delivery")
+        parser.add_argument("--keyboard", action="store_true", help="also verify focused keyboard delivery")
         parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
         if not args.private_bus:
