@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -74,14 +75,14 @@ def fixture(editable=False):
     Gtk.main()
 
 
-def spawn(stack, command, env, *, pass_fds=(), **kwargs):
+def spawn(stack, command, env, *, pass_fds=(), stop_timeout=3, **kwargs):
     proc = subprocess.Popen(command, env=env, pass_fds=pass_fds, **kwargs)
 
     def stop():
         if proc.poll() is None:
             proc.terminate()
         try:
-            proc.wait(timeout=3)
+            proc.wait(timeout=stop_timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3)
@@ -176,34 +177,56 @@ def smoke(args):
         (config / "rc.xml").write_text("<labwc_config/>", encoding="utf-8")
         for name in ("autostart", "shutdown", "environment"):
             (config / name).touch()
-        sockets = [("capture", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)),
-                   ("click", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET))]
         if args.keyboard:
-            sockets.append(("keyboard", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)))
             env.update(XKB_DEFAULT_RULES="evdev", XKB_DEFAULT_MODEL="pc105", XKB_DEFAULT_LAYOUT="us",
                        XKB_DEFAULT_VARIANT="", XKB_DEFAULT_OPTIONS="")
-        labwc_cmd = [args.labwc, "-C", str(config)]
-        mcp_cmd = [args.ocu, "mcp"]
-        for name, host_sock, labwc_sock in sockets:
-            stack.enter_context(host_sock)
-            stack.enter_context(labwc_sock)
-            labwc_cmd += [f"--computer-use-{name}-fd", str(labwc_sock.fileno())]
-            mcp_cmd += [f"--labwc-{name}-fd", str(host_sock.fileno())]
         logs = stack.enter_context(open(root / "labwc.log", "w+"))
-        server = spawn(stack, labwc_cmd, env, pass_fds=tuple(sock.fileno() for _, _, sock in sockets),
-                       stdout=logs, stderr=logs)
-        for _, _, sock in sockets:
-            sock.close()
         runtime = Path(env["XDG_RUNTIME_DIR"])
-        exported = runtime / "labwc" / f"views-{server.pid}.json"
+        mcp = None
+        if args.launcher:
+            pair = root / "releases" / "fixture"
+            pair.mkdir(parents=True)
+            shutil.copy(args.labwc, pair / "labwc")
+            shutil.copy(args.ocu, pair / "open-computer-use")
+            (root / "current").symlink_to("releases/fixture")
+            command = [sys.executable, args.launcher, "--root", str(root), "--config-dir", str(config)]
+            rejected = subprocess.run(command + ["--expect-release", "other"], env=env,
+                                      capture_output=True, timeout=5)
+            assert rejected.returncode == 1 and not rejected.stdout and b"nothing started" in rejected.stderr
+            assert not list(runtime.iterdir()), "mismatched release started a compositor"
+            command += ["--expect-release", "fixture"]
+            if args.keyboard:
+                command.append("--keyboard")
+            server = mcp = spawn(stack, command, env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=logs, stop_timeout=12)
+        else:
+            sockets = [("capture", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)),
+                       ("click", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET))]
+            if args.keyboard:
+                sockets.append(("keyboard", *socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)))
+            labwc_cmd = [args.labwc, "-C", str(config)]
+            mcp_cmd = [args.ocu, "mcp"]
+            for name, host_sock, labwc_sock in sockets:
+                stack.enter_context(host_sock)
+                stack.enter_context(labwc_sock)
+                labwc_cmd += [f"--computer-use-{name}-fd", str(labwc_sock.fileno())]
+                mcp_cmd += [f"--labwc-{name}-fd", str(host_sock.fileno())]
+            server = spawn(stack, labwc_cmd, env, pass_fds=tuple(sock.fileno() for _, _, sock in sockets),
+                           stdout=logs, stderr=logs)
+            for _, _, sock in sockets:
+                sock.close()
 
         def wait_view(client=None):
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 if server.poll() is not None or (client and client.poll() is not None):
                     break
-                if exported.is_file():
-                    doc = json.loads(exported.read_text(encoding="utf-8"))
+                # The launcher owns the compositor PID; the runtime directory
+                # is private to this test and contains one compositor only.
+                exports = list((runtime / "labwc").glob("views-*.json")) if args.launcher else [
+                    runtime / "labwc" / f"views-{server.pid}.json"]
+                if len(exports) == 1 and exports[0].is_file():
+                    doc = json.loads(exports[0].read_text(encoding="utf-8"))
                     if client is None or any(v["pid"] == client.pid and v["title"] == TITLE and v["visible"] for v in doc["views"]):
                         return doc
                 time.sleep(0.02)
@@ -217,10 +240,11 @@ def smoke(args):
         client = spawn(stack, [sys.executable, __file__, "--fixture"], env, stdout=subprocess.PIPE)
         doc = wait_view(client)
         box = next(v["content"] for v in doc["views"] if v["pid"] == client.pid and v["title"] == TITLE)
-        mcp = spawn(stack, mcp_cmd, env, pass_fds=tuple(sock.fileno() for _, sock, _ in sockets),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        for _, sock, _ in sockets:
-            sock.close()
+        if mcp is None:
+            mcp = spawn(stack, mcp_cmd, env, pass_fds=tuple(sock.fileno() for _, sock, _ in sockets),
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            for _, sock, _ in sockets:
+                sock.close()
         next_id = 0
 
         def rpc(method, params=None):
@@ -394,6 +418,14 @@ def smoke(args):
             assert all(line.startswith("held-motion ") for line in held), held
             print("PASS: same-window drag motion arrived before release and the next click succeeded", flush=True)
         print("PASS: GTK received exactly the expected MCP button events", flush=True)
+        if args.launcher:
+            mcp.stdin.close()
+            code = mcp.wait(timeout=12)
+            logs.seek(0)
+            assert code == 0, logs.read()
+            assert not (runtime / env["WAYLAND_DISPLAY"]).exists(), "Wayland socket remained after MCP EOF"
+            assert not list((runtime / "labwc").glob("views-*.json")), "view snapshot remained after MCP EOF"
+            print("PASS: selected pair launched and both processes stopped on MCP EOF", flush=True)
 
 
 if __name__ == "__main__":
@@ -408,6 +440,8 @@ if __name__ == "__main__":
         parser.add_argument("--drag", action="store_true", help="also verify observation-bound drag delivery")
         parser.add_argument("--keyboard", action="store_true", help="also verify focused keyboard delivery")
         parser.add_argument("--text", action="store_true", help="also verify AT-SPI Unicode text insertion")
+        parser.add_argument("--launcher", type=lambda arg: str(Path(arg).resolve(strict=True)),
+                            help="stage the pair and exercise the trusted stdio launcher")
         parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
         if not args.private_bus:

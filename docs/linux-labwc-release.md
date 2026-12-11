@@ -30,7 +30,8 @@ python3 scripts/linux-labwc-select-release.py --root "$RELEASE_ROOT" \
 pair=$(realpath -e -- "$RELEASE_ROOT/current")
 test "$pair" = "$(realpath -e -- "$RELEASE_ROOT/releases/$CANDIDATE")"
 python3 scripts/tests/linux-labwc-mcp-smoke.py \
-    --labwc "$pair/labwc" --ocu "$pair/open-computer-use" --drag --keyboard --text
+    --labwc "$pair/labwc" --ocu "$pair/open-computer-use" --drag --keyboard --text \
+    --launcher scripts/linux-labwc-session.py
 ```
 
 Resolve `current` **once** and use that directory for both binaries: two
@@ -43,6 +44,29 @@ to additionally exercise 1.25x scale and 90-degree rotation. Only pass flags
 supported by the selected release. A real SDDM/LXQt launch is separate and
 requires explicit agreement on the test window, allowed operations, exclusive
 board use, and the session restart.
+
+## Start a controlled session
+
+A trusted stdio MCP host can run the launcher in a fresh login context after
+selection. Use a session-owned `XDG_RUNTIME_DIR` (mode `0700`), the D-Bus address
+for that same session, and a trusted labwc configuration directory. Do not
+supply an existing display, snapshot override, or AT-SPI bus override. For
+headless development, use the isolated smoke instead of reusing a desktop bus.
+
+```sh
+python3 scripts/linux-labwc-session.py --root "$RELEASE_ROOT" \
+    --expect-release "$CANDIDATE" --config-dir "$LABWC_CONFIG_DIR" --keyboard
+```
+
+The launcher pins the selected version directory, creates separate unnamed
+socketpairs, and looks for readiness from the compositor it started. It
+requires the Wayland socket's kernel PID and UID to match that process before
+launching OCU. MCP uses stdin/stdout; logs go to stderr. Close the host's input
+to terminate OCU and then labwc, or signal the launcher for orderly teardown.
+`--keyboard` separately opts into targeted `press_key`; omit it for older pairs
+without that capability. This is not an SDDM session installer, and it does not
+start LXQt unless the trusted compositor configuration does so. No new MCP
+listener is created. Retain the baseline pair until the candidate exits.
 
 ## Roll back
 

@@ -94,3 +94,8 @@
 
 - The `--text` smoke option adds a separate synthetic GTK entry. It refuses a write before the app snapshot, then verifies a single exact write containing CJK, an accented letter, and an emoji using both the GTK change event and AT-SPI read-back. No additional text or key event is expected.
 - Local sanitizer and K3 native headless runs passed alongside scaled/rotated capture, click, drag and targeted-key checks. This exercises the existing AT-SPI text path without changing or introducing an input fallback.
+
+## Controlled stdio launcher
+
+- Pin one previously verified release pair for the entire session. The launcher verifies the new compositor's snapshot and kernel socket credentials before attaching OCU, and hands off only the explicitly permitted private descriptors. It never installs a desktop session or opens an MCP listener.
+- Four isolated tests cover the readiness identity gates. The full GTK smoke through the launcher passed locally and on K3 RISC-V, including rejection of an unexpected selected release and cleanup of the Wayland socket and view snapshot after MCP EOF. The system compositor and its backup were unchanged. The real SDDM/LXQt path remains untested.
