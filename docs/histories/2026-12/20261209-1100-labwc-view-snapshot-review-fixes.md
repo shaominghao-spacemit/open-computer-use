@@ -44,3 +44,9 @@
 
 - Open labwc snapshots with `O_NONBLOCK` and check the opened descriptor before reading. Only regular files up to 4 MiB are accepted, including for the explicit override. A bounded read enforces the limit even if the file grows after the metadata check.
 - Invalid snapshot files make labwc geometry unavailable without failing an AT-SPI semantic action. Regression tests cover a FIFO with no writer and valid JSON at and above the size limit.
+
+## Targeted-click diagnostic
+
+- Add `labwc-test-click` for isolated fixtures with known content-local coordinates. It accepts only a private inherited Unix socket and verifies the snapshot, layout rectangle, and click channel's compositor PID before sending input. This does not change the public click or drag tools.
+- Do not retry on a lost or invalid click acknowledgement; report unknown delivery. The compositor acknowledgement does not verify application behavior.
+- Linux Go tests, `go vet`, and the protocol race test passed. The labwc headless fixture also passed on the local ASAN/UBSAN build and on K3 RISC-V: the two intended windows each received exactly one press/release pair at the requested point, with no additional button events from rejected requests.

@@ -1458,6 +1458,8 @@ func runCLI(args []string, stdout io.Writer) error {
 		return nil
 	case "mcp":
 		return runMCP(os.Stdin, stdout)
+	case "labwc-test-click":
+		return runLabwcTestClick(args[1:], stdout)
 	case "doctor":
 		if len(args) > 1 && args[1] == "--json" {
 			return errors.New("doctor --json permission diagnostics are only supported on macOS")
