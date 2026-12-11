@@ -84,3 +84,8 @@
 - An optional `--labwc-keyboard-fd FD` accepts a third, distinct inherited socket. With this channel enabled, `press_key` requires the screenshot's one-use `observation_id`. The compositor verifies the observed root is still the actual keyboard recipient and resolves the key against the current layout. It does not change focus. A refusal or ambiguous acknowledgement never falls back to another input path.
 - The private channel supports printable ASCII and selected navigation/function keys, with modifiers supported by the current keymap. Use explicit `Ctrl` or `Win`; Command aliases with context-dependent semantics are refused. Existing AT-SPI text operations and sessions without the third channel keep their previous behavior.
 - Add `--keyboard` to the isolated MCP smoke. Local ASAN/UBSAN and native K3 RISC-V runs with `--drag` and the 1.25x/90-degree output verified balanced `Ctrl+a`, `Shift+a`, and `b` events, restoration of modifiers, and refusal after a second synthetic window took focus. No event reached the second window on the refused request.
+
+## Release selection and rollback rehearsal
+
+- The [staging and rollback procedure](../../linux-labwc-release.md) selects one verified version directory for the labwc/OCU pair, without changing an installed executable or running session. The selector checks the expected prior selection and both trusted artifact digests before changing `current` atomically.
+- K3 RISC-V rehearsal selected the keyboard-capable candidate, passed the full isolated GTK smoke, then rolled back to the prior drag-capable pair and passed its smoke. Both system compositor binaries retained their original hashes. No production SDDM/LXQt switch or real-session acceptance was performed.
