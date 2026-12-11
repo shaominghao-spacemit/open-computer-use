@@ -18,9 +18,10 @@ import tempfile
 import time
 
 TITLE = "OCU Labwc Smoke"
+TEST_TEXT = "K3 \u4f60\u597d \u00e9 \U0001f680"
 
 
-def fixture():
+def fixture(editable=False):
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
@@ -62,6 +63,13 @@ def fixture():
     for signal in ("key-press-event", "key-release-event"):
         window.connect(signal, record_key, signal)
     window.connect("focus-in-event", lambda *_: print("keyboard-focus", flush=True))
+    if editable:
+        entry = Gtk.Entry()
+        entry.set_name("ocu-smoke-entry")
+        entry.connect("changed", lambda widget: print(
+            "text-changed " + json.dumps(widget.get_text()), flush=True))
+        window.add(entry)
+        window.set_focus(entry)
     window.show_all()
     Gtk.main()
 
@@ -204,7 +212,7 @@ def smoke(args):
 
         env["WAYLAND_DISPLAY"] = wait_view()["wayland_display"]
         stack.enter_context(fixture_device(runtime / env["WAYLAND_DISPLAY"]))
-        if args.keyboard:
+        if args.keyboard or args.text:
             stack.enter_context(fixture_device(runtime / env["WAYLAND_DISPLAY"], keyboard=True))
         client = spawn(stack, [sys.executable, __file__, "--fixture"], env, stdout=subprocess.PIPE)
         doc = wait_view(client)
@@ -334,6 +342,28 @@ def smoke(args):
             assert rejected["isError"] and "does not hold keyboard focus" in rejected["content"][0]["text"], rejected
             if select.select([blocker.stdout], [], [], 0.2)[0]:
                 raise RuntimeError("unexpected event in second synthetic window")
+        if args.text:
+            editor = spawn(stack, [sys.executable, __file__, "--text-fixture"], env, stdout=subprocess.PIPE)
+            wait_view(editor)
+            if not select.select([editor.stdout], [], [], 3)[0] or editor.stdout.readline() != b"keyboard-focus\n":
+                raise RuntimeError("synthetic text window did not obtain keyboard focus")
+            target = str(editor.pid)
+            before = call("type_text", app=target, text=TEST_TEXT)
+            assert before["isError"], "text write without an app snapshot was accepted"
+            assert not select.select([editor.stdout], [], [], 0.2)[0], "unexpected event before text write"
+            state = call("get_app_state", app=target, include_screenshot=False)
+            assert not state["isError"], state
+            result = call("type_text", app=target, text=TEST_TEXT)
+            assert not result["isError"], result
+            if not select.select([editor.stdout], [], [], 3)[0]:
+                raise RuntimeError("synthetic GTK entry did not change")
+            change = editor.stdout.readline().decode("ascii")
+            assert change.startswith("text-changed "), change
+            assert json.loads(change.removeprefix("text-changed ")) == TEST_TEXT, change
+            state = call("get_app_state", app=target, include_screenshot=False)
+            assert not state["isError"] and TEST_TEXT in state["content"][0]["text"], state
+            assert not select.select([editor.stdout], [], [], 0.2)[0], "extra text or keyboard event"
+            print("PASS: Unicode text inserted once and verified by GTK and AT-SPI", flush=True)
         line = call("get_app_state", include_screenshot=False, max_tree_nodes=10)
         assert not line["isError"] and all(item["type"] != "image" for item in line["content"]), line
         events = bytearray()
@@ -367,8 +397,8 @@ def smoke(args):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--fixture"]:
-        fixture()
+    if sys.argv[1:] in (["--fixture"], ["--text-fixture"]):
+        fixture(editable=sys.argv[1] == "--text-fixture")
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--labwc", required=True, type=lambda arg: str(Path(arg).resolve(strict=True)))
@@ -377,6 +407,7 @@ if __name__ == "__main__":
                             help="also verify a 1.25x, 90-degree headless output")
         parser.add_argument("--drag", action="store_true", help="also verify observation-bound drag delivery")
         parser.add_argument("--keyboard", action="store_true", help="also verify focused keyboard delivery")
+        parser.add_argument("--text", action="store_true", help="also verify AT-SPI Unicode text insertion")
         parser.add_argument("--private-bus", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
         if not args.private_bus:

@@ -30,13 +30,15 @@ python3 scripts/linux-labwc-select-release.py --root "$RELEASE_ROOT" \
 pair=$(realpath -e -- "$RELEASE_ROOT/current")
 test "$pair" = "$(realpath -e -- "$RELEASE_ROOT/releases/$CANDIDATE")"
 python3 scripts/tests/linux-labwc-mcp-smoke.py \
-    --labwc "$pair/labwc" --ocu "$pair/open-computer-use" --drag --keyboard
+    --labwc "$pair/labwc" --ocu "$pair/open-computer-use" --drag --keyboard --text
 ```
 
 Resolve `current` **once** and use that directory for both binaries: two
 independent lookups could straddle a release switch. The smoke creates a
 headless Wayland server, private D-Bus session, and synthetic GTK windows. It
-requires `dbus-run-session`, PyGObject/GTK 3, and Pillow. Pass `--wlr-randr PATH`
+requires `dbus-run-session`, PyGObject/GTK 3, and Pillow. `--text` verifies an
+exact Unicode write to a synthetic GTK entry with an AT-SPI read-back and no
+additional keyboard events. Pass `--wlr-randr PATH`
 to additionally exercise 1.25x scale and 90-degree rotation. Only pass flags
 supported by the selected release. A real SDDM/LXQt launch is separate and
 requires explicit agreement on the test window, allowed operations, exclusive

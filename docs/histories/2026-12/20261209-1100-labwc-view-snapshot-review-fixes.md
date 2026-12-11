@@ -89,3 +89,8 @@
 
 - The [staging and rollback procedure](../../linux-labwc-release.md) selects one verified version directory for the labwc/OCU pair, without changing an installed executable or running session. The selector checks the expected prior selection and both trusted artifact digests before changing `current` atomically.
 - K3 RISC-V rehearsal selected the keyboard-capable candidate, passed the full isolated GTK smoke, then rolled back to the prior drag-capable pair and passed its smoke. Both system compositor binaries retained their original hashes. No production SDDM/LXQt switch or real-session acceptance was performed.
+
+## Unicode text acceptance
+
+- The `--text` smoke option adds a separate synthetic GTK entry. It refuses a write before the app snapshot, then verifies a single exact write containing CJK, an accented letter, and an emoji using both the GTK change event and AT-SPI read-back. No additional text or key event is expected.
+- Local sanitizer and K3 native headless runs passed alongside scaled/rotated capture, click, drag and targeted-key checks. This exercises the existing AT-SPI text path without changing or introducing an input fallback.
